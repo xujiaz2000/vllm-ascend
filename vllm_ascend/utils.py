@@ -136,6 +136,22 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
     return profile_tokens
 
 
+def model_uses_minimax_m3_sparse_dcp(model_config: Any) -> bool:
+    """MiniMax targets whose entire decoder uses block-sparse attention."""
+    if getattr(model_config, "architecture", None) not in (
+        "MiniMaxM3SparseForConditionalGeneration",
+        "MiniMaxM3SparseForCausalLM",
+    ):
+        return False
+    text = model_config.hf_text_config
+    sparse = getattr(text, "sparse_attention_config", None)
+    if sparse:
+        layers = sparse.get("sparse_attention_freq") or ()
+        return len(layers) == text.num_hidden_layers and all(layers)
+    layers = getattr(text, "layer_types", None) or ()
+    return len(layers) == text.num_hidden_layers and all(layer == "minimax_m3_sparse" for layer in layers)
+
+
 def model_supports_dcp(model_config: Any) -> bool:
     """Whether the model enables MLA or uses Ascend SFA attention."""
     return getattr(model_config, "use_mla", False) or model_uses_sfa_sparse(model_config)

@@ -9,6 +9,8 @@ import torch
 
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3SparseAttention
 from vllm_ascend.models.minimax_m3.msa_m3 import (
+    AscendMiniMaxM3IndexerMetadata,
+    AscendMiniMaxM3SparseMetadata,
     minimax_m3_fused_sparse_forward,
     minimax_m3_fused_sparse_forward_fake,
 )
@@ -172,7 +174,7 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
     main_slots, index_slots = torch.tensor([3, -1, 8]), torch.tensor([7, 2, -1])
     context = SimpleNamespace(
         attn_metadata={
-            "main": SimpleNamespace(slot_mapping=main_slots, num_actual_tokens=3),
+            "main": SimpleNamespace(slot_mapping=main_slots, num_actual_tokens=3, pcp_kv_gather=False),
             "index": SimpleNamespace(slot_mapping=index_slots),
         }
     )
@@ -194,3 +196,74 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
     assert kernel.call_args.args[11] is index_slots
     assert kernel.call_args.args[12] == 3
     layer._insert_kv.assert_not_called()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("local_tokens", [0, 1])
+def test_pcp_writes_gathered_rows_with_independent_main_and_index_slots(dtype, local_tokens):
+    module = "vllm_ascend.models.minimax_m3.minimax_m3"
+    main_slots = torch.tensor([0 if local_tokens else -1, -1, -1, 3], dtype=torch.int32)
+    index_slots = torch.tensor([4 if local_tokens else -1, -1, 6, 7], dtype=torch.int32)
+    md = dict(
+        seq_lens=torch.tensor([1]),
+        max_seq_len=1,
+        num_actual_tokens=local_tokens,
+        num_decodes=local_tokens,
+        num_decode_tokens=local_tokens,
+        num_prefills=0,
+        num_prefill_tokens=0,
+    )
+    context = SimpleNamespace(
+        attn_metadata={
+            "main": AscendMiniMaxM3SparseMetadata(**md, slot_mapping=main_slots, pcp_kv_gather=True),
+            "index": AscendMiniMaxM3IndexerMetadata(**md, slot_mapping=index_slots),
+        }
+    )
+    layer = SimpleNamespace(
+        kv_cache=torch.empty(2, 2, 4, 2, 4, dtype=dtype),
+        indexer=SimpleNamespace(
+            index_cache=SimpleNamespace(prefix="index", kv_cache=torch.empty(2, 4, 4, dtype=dtype))
+        ),
+        layer_name="main",
+        num_kv_heads=2,
+        head_dim=4,
+    )
+
+    # Two local PCP rows are communicated, even with one actual token. A
+    # third row, potentially padded for other parallelism, has no PCP slot.
+    def rows(offset, width):
+        bits = torch.arange(3 * width, dtype=torch.uint8).reshape(3, width) + offset
+        return bits.view(dtype) if dtype == torch.float8_e4m3fn else bits.to(dtype)
+
+    key, value, index_key = rows(0, 8), rows(64, 8), rows(124, 4)
+    group = Mock(world_size=2)
+    group.all_gather.side_effect = lambda x, dim: torch.cat((x, x.flip(0)), dim=dim)
+    with (
+        patch(f"{module}.get_forward_context", return_value=context),
+        patch(f"{module}.get_pcp_group", return_value=group),
+        patch(f"{module}.DeviceOperator.reshape_and_cache") as main_write,
+        patch(f"{module}._scatter_index_cache") as index_write,
+    ):
+        MiniMaxM3SparseAttention._insert_kv(layer, key, value, index_key)
+    group.all_gather.assert_called_once()
+    assert group.all_gather.call_args.args[0].dtype == (torch.uint8 if dtype == torch.float8_e4m3fn else dtype)
+    assert main_write.call_args.args[-1].tolist() == main_slots.tolist()
+    assert index_write.call_args.args[-1].tolist() == index_slots.tolist()
+    for value_in, value_out in zip(
+        (key, value, index_key), (*main_write.call_args.args[:2], index_write.call_args.args[1])
+    ):
+        expected = value_in.view(torch.uint8)[[0, 1, 1, 0]]
+        assert torch.equal(value_out.flatten(1).view(torch.uint8), expected)
+
+
+def test_fused_pcp_step_reuses_projected_inputs_before_cache_exchange():
+    layer = make_layer()
+    layer.layer_name = "main"
+    layer._sparse_prepare = Mock(return_value=tuple(torch.zeros(3, 4) for _ in range(5)))
+    layer._run_sparse_attention = Mock()
+    context = SimpleNamespace(attn_metadata={"main": SimpleNamespace(pcp_kv_gather=True)})
+    qkv, index_qk, positions, output = torch.zeros(3, 32), torch.zeros(3, 8), torch.arange(3), torch.empty(3, 16)
+    with patch("vllm_ascend.models.minimax_m3.minimax_m3.get_forward_context", return_value=context):
+        MiniMaxM3SparseAttention._run_fused_sparse_attention(layer, qkv, positions, output, index_qk)
+    layer._sparse_prepare.assert_called_once_with(positions, qkv, index_qk)
+    layer._run_sparse_attention.assert_called_once_with(*layer._sparse_prepare.return_value, output)

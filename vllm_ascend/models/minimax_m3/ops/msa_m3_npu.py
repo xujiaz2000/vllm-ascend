@@ -6,13 +6,16 @@ from __future__ import annotations
 from functools import lru_cache
 from importlib import import_module
 from inspect import signature
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
 from vllm_ascend.utils import enable_custom_op
+
+if TYPE_CHECKING:
+    from vllm_ascend.attention.context_parallel.common_cp import DCPImplMixin
 
 # Existing mode for A5 FP8 KV-gather-Q prefill.
 _SPARSE_ATTN_INNER_PRECISE = 4
@@ -152,9 +155,10 @@ def _build_cu_seqlens_q(query_lens: torch.Tensor) -> torch.Tensor:
     return cu_seqlens_q
 
 
-def _gbsa_softmax_precision(kv_cache_dtype: torch.dtype) -> int:
+def _gbsa_softmax_precision(kv_cache_dtype: torch.dtype, *, return_softmax_lse: bool = False) -> int:
     if kv_cache_dtype == torch.float8_e4m3fn:
-        return _GBSA_FP8_SOFTMAX_PRECISION
+        # Quant mode 5 emits FP32 LSE only in its high-precision mode.
+        return _GBSA_SOFTMAX_PRECISION if return_softmax_lse else _GBSA_FP8_SOFTMAX_PRECISION
     if kv_cache_dtype == torch.bfloat16:
         return get_current_hardware_profile().minimax_m3_gbsa_bf16_softmax_precision
     return _GBSA_SOFTMAX_PRECISION
@@ -214,6 +218,16 @@ def _build_generic_block_sparse_attention_metadata(
     )
 
 
+def _visible_decode_blocks(seq_lens: torch.Tensor, query_len: int) -> torch.Tensor:
+    # Each speculative query has its own causal boundary, including in padded rows.
+    offsets = torch.arange(query_len, dtype=torch.int32, device=seq_lens.device)
+    return torch.div(
+        seq_lens[:, None] - query_len + offsets + _MSA_INDEX_BLOCK_SIZE,
+        _MSA_INDEX_BLOCK_SIZE,
+        rounding_mode="floor",
+    ).flatten()
+
+
 def _decode_gbsa_block_counts(
     seq_lens: torch.Tensor,
     query_len: int,
@@ -223,12 +237,7 @@ def _decode_gbsa_block_counts(
 ) -> torch.Tensor:
     # Match the causal validity mask in index_decode_topk_fused, including
     # zero-length graph padding and each speculative token's query offset.
-    offsets = torch.arange(query_len, dtype=torch.int32, device=seq_lens.device)
-    visible_blocks = torch.div(
-        seq_lens[:, None] - query_len + offsets + _MSA_INDEX_BLOCK_SIZE,
-        _MSA_INDEX_BLOCK_SIZE,
-        rounding_mode="floor",
-    ).clamp_(0, min(topk, logical_block_count))
+    visible_blocks = _visible_decode_blocks(seq_lens, query_len).clamp_(0, min(topk, logical_block_count))
     return visible_blocks.reshape(1, -1).expand(num_kv_heads, -1).contiguous()
 
 
@@ -266,14 +275,16 @@ def prepare_decode_gbsa_metadata(
 
 def _sort_valid_gbsa_prefix(
     topk_idx: torch.Tensor,
-    select_num_idx: torch.Tensor,
+    select_num_idx: torch.Tensor | None,
 ) -> torch.Tensor:
     """Sort valid logical blocks, preserving counts and trailing -1 padding."""
     # Logical block IDs are small exact FP32 integers. Sorting FP32 avoids
     # the slow integer Sort path on Ascend; GBSA still consumes int32 IDs.
     indices = topk_idx.to(dtype=torch.float32)
-    positions = torch.arange(indices.shape[-1], device=indices.device, dtype=torch.int32)
-    valid = (positions < select_num_idx.unsqueeze(-1)) & (indices >= 0)
+    valid = indices >= 0
+    if select_num_idx is not None:
+        positions = torch.arange(indices.shape[-1], device=indices.device, dtype=torch.int32)
+        valid &= positions < select_num_idx.unsqueeze(-1)
     sentinel = float("inf")
     keys = torch.where(valid, indices, sentinel)
     ordered = torch.sort(keys, dim=-1).values
@@ -298,7 +309,8 @@ def _run_generic_block_sparse_attention(
     dequant_scale: torch.Tensor | None = None,
     gbsa_metadata_cache: dict[tuple[Any, ...], torch.Tensor] | None = None,
     indices_are_sorted: bool = False,
-) -> torch.Tensor:
+    return_softmax_lse: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Run MiniMax-M3 sparse attention through CANN Ops GBSA."""
     del dequant_scale
     select_num_idx = select_num_idx.to(dtype=torch.int32).contiguous()
@@ -312,14 +324,13 @@ def _run_generic_block_sparse_attention(
     seq_lens = seq_lens.to(dtype=torch.int32).contiguous()
 
     quant_mode = _GBSA_NO_QUANT
-    softmax_precision = _gbsa_softmax_precision(key.dtype)
+    softmax_precision = _gbsa_softmax_precision(key.dtype, return_softmax_lse=return_softmax_lse)
     quant_kwargs: dict[str, Any] = {}
     if key.dtype == torch.float8_e4m3fn:
         if value.dtype != torch.float8_e4m3fn:
             raise TypeError("MiniMax-M3 FP8 sparse attention requires both K and V caches in E4M3")
         q = _to_fp8_e4m3(q)
         quant_mode = _GBSA_FP8_STATIC_CAST_P
-        # GBSA quant mode 5 requires precision 1. BF16 follows the hardware policy.
         quant_kwargs = {"attention_out_dtype": torch.bfloat16}
     elif q.dtype != key.dtype or value.dtype != key.dtype:
         raise TypeError("MiniMax-M3 sparse attention requires Q, K, and V to have the same dtype")
@@ -372,7 +383,7 @@ def _run_generic_block_sparse_attention(
         )
         if cache is not None:
             cache[cache_key] = gbsa_metadata
-    out, _ = generic_block_sparse_attention(
+    return generic_block_sparse_attention(
         q,
         key,
         value,
@@ -389,10 +400,9 @@ def _run_generic_block_sparse_attention(
         mask_mode=_GBSA_MASK_MODE_CAUSAL,
         quant_mode=quant_mode,
         softmax_precision=softmax_precision,
-        return_softmax_lse=False,
+        return_softmax_lse=return_softmax_lse,
         **quant_kwargs,
     )
-    return out
 
 
 def _build_cu_block_lens(
@@ -688,7 +698,7 @@ def _minimax_m3_sparse_attn_a3(
     max_query_len: int = -1,
 ) -> None:
     key, value = _split_main_kv_cache(kv_cache)
-    out = _run_generic_block_sparse_attention(
+    out, _ = _run_generic_block_sparse_attention(
         q,
         key,
         value,
@@ -849,12 +859,35 @@ def minimax_m3_sparse_attn_decode(
     cu_seqlens_q: torch.Tensor | None = None,
     gbsa_metadata_cache: dict[tuple[Any, ...], torch.Tensor] | None = None,
     indices_are_sorted: bool = False,
+    dcp: DCPImplMixin | None = None,
+    dcp_blocks_per_interleave: int = 1,
 ) -> None:
-    """Run sparse decode through CANN Ops generic block sparse attention."""
+    """Run sparse decode, merging owner-local contributions when DCP is enabled."""
     if q.shape[0] != seq_lens.shape[0] * decode_query_len:
         raise ValueError("Decode query tokens must equal request count times decode_query_len")
 
     key, value = _split_main_kv_cache(kv_cache)
+    if dcp is not None:
+        # Keep logical IDs for the causal mask. The expanded table resolves an
+        # owned block to its rank-local physical page without renumbering it.
+        if dcp.pcp_group.world_size == 1:
+            q = dcp._dcp_all_gather(q, dim=1)
+        else:
+            # PCP peers already hold identical TP heads for replicated decode.
+            (q,) = dcp._dcp_all_gather_fragments(q, dim=1)
+        q = q.contiguous()
+        stripes = topk_idx if dcp_blocks_per_interleave == 1 else topk_idx // dcp_blocks_per_interleave
+        owned = stripes % dcp.dcp_size == dcp.dcp_rank
+        visible_blocks = _visible_decode_blocks(seq_lens, decode_query_len).view(1, -1, 1)
+        # Owner filtering leaves holes; GBSA consumes a sorted, packed prefix.
+        topk_idx = _sort_valid_gbsa_prefix(
+            torch.where(owned & (topk_idx < visible_blocks), topk_idx, -1), select_num_idx
+        )
+        select_num_idx = _select_num_idx_from_topk(topk_idx)
+        indices_are_sorted = True
+        # TopK varies by layer and graph replay, so rebuild the local schedule.
+        gbsa_metadata_cache = None
+
     # The model metadata builder prepares this immutable uniform prefix once
     # per query length, outside the per-layer attention/graph execution.
     # Keep the fallback for direct callers that do not supply model metadata.
@@ -866,7 +899,7 @@ def minimax_m3_sparse_attn_decode(
     if select_num_idx is None:
         select_num_idx = _select_num_idx_from_topk(topk_idx)
 
-    out = _run_generic_block_sparse_attention(
+    out, lse = _run_generic_block_sparse_attention(
         q,
         key,
         value,
@@ -882,5 +915,12 @@ def minimax_m3_sparse_attn_decode(
         dequant_scale=dequant_scale,
         gbsa_metadata_cache=gbsa_metadata_cache,
         indices_are_sorted=indices_are_sorted,
+        return_softmax_lse=dcp is not None,
     )
+    if dcp is not None:
+        # Native DCP uses one KV head shared by all gathered query heads.
+        empty = (select_num_idx[0] == 0).view(-1, 1, 1)
+        out.masked_fill_(empty, 0)
+        lse.masked_fill_(empty, -torch.inf)
+        out = dcp._merge_dcp_attention_output(out, lse)
     output.copy_(out)

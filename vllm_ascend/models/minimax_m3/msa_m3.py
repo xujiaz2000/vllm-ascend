@@ -14,7 +14,7 @@ from torch import nn
 from torch.nn.parameter import Parameter
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
-from vllm.distributed import divide, get_tensor_model_parallel_world_size
+from vllm.distributed import divide, get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import (
@@ -23,6 +23,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.parameter import BasevLLMParameter, BlockQuantScaleParameter
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -42,6 +43,21 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.context_parallel.common_cp import (
+    DCPImplMixin,
+    build_pcp_ordered_slot_mapping,
+    get_cp_max_num_reqs,
+)
+from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
+    as_byte_view,
+    build_sfa_dcp_compact_kv_metadata,
+    build_sfa_dcp_replicated_block_table,
+    build_sfa_dcp_replicated_slot_mapping,
+    get_sfa_dcp_local_block_table,
+    get_sfa_dcp_max_local_block_table_cols,
+    get_sfa_pcp_global_metadata,
+)
+from vllm_ascend.attention.utils import has_requests_to_run_as_prefill
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
@@ -51,6 +67,7 @@ from vllm_ascend.device.hardware_profile import (
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     _MSA_INDEX_BLOCK_SIZE,
     _decode_gbsa_metadata_key,
+    _split_main_kv_cache,
     minimax_m3_sparse_attn,
     minimax_m3_sparse_attn_decode,
     prepare_decode_gbsa_metadata,
@@ -71,6 +88,13 @@ from vllm_ascend.ops.linear_op import get_parallel_op
 
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
+
+
+def _minimax_pcp_gathers_kv(common: CommonAttentionMetadata, dcp_size: int) -> bool:
+    context = getattr(common, "pcp_context", None)
+    # PCP-only assigns each decode request to a single rank. With DCP every
+    # rank already computes the same decode KV, including speculative tokens.
+    return context is not None and (dcp_size == 1 or has_requests_to_run_as_prefill(context.global_batch))
 
 
 @lru_cache
@@ -320,12 +344,14 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         compilation_config.static_forward_context[prefix] = self
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        parallel_config = getattr(vllm_config, "parallel_config", None)
         return AscendSFAIndexerCacheSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
             cache_dtype_str=self.kv_cache_dtype,
+            sfa_dcp_replicated_indexer_size=getattr(parallel_config, "decode_context_parallel_size", 1),
         )
 
     def forward(self) -> None: ...
@@ -383,7 +409,7 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True, supports_dcp_with_varlen=True)
         self.context_len_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
@@ -398,6 +424,39 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             torch.empty_like(self.context_len_buffer) if _USE_ASCENDC_INDEX_SCORE_DECODE else None
         )
         self.attn_mask_builder = AttentionMaskBuilder(device) if _USE_ASCENDC_INDEX_SCORE_PREFILL else None
+        self.indexer_replicas = getattr(kv_cache_spec, "sfa_dcp_replicated_indexer_size", 1)
+        if self.indexer_replicas > 1:
+            physical_block_size = kv_cache_spec.block_table_block_size or self.block_size
+            self.indexer_blocks_per_page = physical_block_size // self.block_size
+            self.indexer_local_cols = get_sfa_dcp_max_local_block_table_cols(
+                vllm_config.model_config.max_model_len,
+                physical_block_size,
+                self.indexer_replicas,
+                self.indexer_blocks_per_page,
+            )
+            global_cols = self.indexer_local_cols * self.indexer_replicas
+            self.indexer_columns = torch.arange(global_cols, dtype=torch.int32, device=device)
+            self.indexer_block_table = torch.empty(
+                (get_cp_max_num_reqs(vllm_config), global_cols), dtype=torch.int32, device=device
+            )
+            slot_capacity = round_up(
+                vllm_config.scheduler_config.max_num_batched_tokens, vllm_config.parallel_config.tensor_parallel_size
+            )
+            self.indexer_slots = torch.empty(slot_capacity, dtype=torch.int32, device=device)
+            pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+            if pcp_size > 1:
+                self.pcp_indexer_slots = self.indexer_slots.new_empty(slot_capacity * pcp_size)
+
+    def _replicated_block_table(self, common: CommonAttentionMetadata) -> torch.Tensor:
+        local_table = get_sfa_dcp_local_block_table(common.block_table_tensor, common.num_reqs, self.indexer_local_cols)
+        return build_sfa_dcp_replicated_block_table(
+            local_table,
+            common.seq_lens,
+            self.indexer_block_table[: common.num_reqs],
+            self.indexer_columns,
+            self.indexer_replicas,
+            self.indexer_blocks_per_page,
+        )
 
     def build(
         self,
@@ -409,6 +468,28 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         query_start_loc = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens
         block_table = common_attn_metadata.block_table_tensor
+        slot_mapping = common_attn_metadata.slot_mapping
+        if self.indexer_replicas > 1:
+            write_common = common_attn_metadata
+            pcp_gather = _minimax_pcp_gathers_kv(common_attn_metadata, self.indexer_replicas)
+            if pcp_gather:
+                write_common = get_sfa_pcp_global_metadata(
+                    common_attn_metadata, common_attn_metadata.pcp_context, common_attn_metadata.pcp_cache_group_idx
+                )
+            block_table = self._replicated_block_table(write_common)
+            slot_mapping = build_sfa_dcp_replicated_slot_mapping(
+                write_common,
+                block_table,
+                self.indexer_slots[: write_common.num_input_tokens],
+                self.block_size,
+                self.indexer_slots.device,
+            )
+            if pcp_gather:
+                # All ranks write the gathered keys, then score their own query segments.
+                slot_mapping = build_pcp_ordered_slot_mapping(
+                    slot_mapping, common_attn_metadata.pcp_context, self.pcp_indexer_slots
+                )
+                block_table = self._replicated_block_table(common_attn_metadata)
         qsl_cpu = common_attn_metadata.query_start_loc_cpu
 
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
@@ -496,7 +577,7 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         return AscendMiniMaxM3IndexerMetadata(
             seq_lens=seq_lens,
             max_seq_len=common_attn_metadata.max_seq_len,
-            slot_mapping=common_attn_metadata.slot_mapping,
+            slot_mapping=slot_mapping,
             num_actual_tokens=num_tokens,
             num_decodes=active_decodes,
             num_decode_tokens=num_decode_tokens,
@@ -511,6 +592,9 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
 
 
 class AscendMiniMaxM3IndexerImpl(nn.Module):
+    supports_pcp = True
+    supports_dcp = True
+
     def __init__(
         self,
         *,
@@ -814,6 +898,7 @@ class AscendMiniMaxM3SparsePrefillMetadata:
     num_union_groups: int = 0
     cu_seqlens_q_int64: torch.Tensor | None = None
     union_gbsa_metadata: dict[tuple[int, int], torch.Tensor] | None = None
+    dcp_local_pages: torch.Tensor | None = None
 
 
 @dataclass
@@ -826,6 +911,7 @@ class AscendMiniMaxM3SparseDecodeMetadata:
     gbsa_metadata_cache: dict[tuple[Any, ...], torch.Tensor] | None = None
     gbsa_metadata_first_layer: str | None = None
     gbsa_metadata_prepared: bool = False
+    dcp_blocks_per_interleave: int = 1
 
 
 @dataclass
@@ -840,6 +926,8 @@ class AscendMiniMaxM3SparseMetadata(AttentionMetadata):
     num_prefill_tokens: int
     prefill: AscendMiniMaxM3SparsePrefillMetadata | None = None
     decode: AscendMiniMaxM3SparseDecodeMetadata | None = None
+    pcp_kv_gather: bool = False
+    pcp_dcp_local_pages: torch.Tensor | None = None
 
 
 class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMaxM3SparseMetadata]):
@@ -855,7 +943,32 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.block_size = kv_cache_spec.block_size
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        context = vllm_config.compilation_config.static_forward_context
+        self.dcp_blocks_per_interleave = 1
+        if self.dcp_size > 1:
+            sparse_block_size = context[layer_names[0]].sparse_block_size
+            if self.block_size != sparse_block_size or sparse_block_size != _MSA_INDEX_BLOCK_SIZE:
+                raise ValueError(
+                    f"MiniMax-M3 DCP addresses each {_MSA_INDEX_BLOCK_SIZE}-token IndexScore block with one KV kernel "
+                    f"page, got sparse block size {sparse_block_size} and kernel page size {self.block_size}."
+                )
+            interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
+            if interleave < sparse_block_size or interleave % sparse_block_size:
+                raise ValueError(
+                    f"MiniMax-M3 DCP requires --cp-kv-cache-interleave-size ({interleave}) to be a positive multiple "
+                    f"of the sparse block size ({sparse_block_size}) so each block has one owner."
+                )
+            self.dcp_blocks_per_interleave = interleave // sparse_block_size
+            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+                # HCCL collects in global rank order; the scheduler stripes in logical DCP order.
+                ranks = get_dcp_group().ranks
+                collective_ranks = sorted(ranks)
+                self.dcp_collective_rank_order = torch.tensor(
+                    [collective_ranks.index(rank) for rank in ranks], device=device, dtype=torch.int32
+                )
+        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True, supports_dcp_with_varlen=True)
+        self.dcp_decode_tables: dict[int, torch.Tensor] = {}
         self.context_len_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
@@ -864,7 +977,6 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         self.prefill_cu_seqlens_q_buffer = torch.empty_like(self.context_len_buffer)
         self.prefill_cu_seqlens_q_int64_buffer = torch.empty_like(self.context_len_buffer, dtype=torch.int64)
         union_configs: set[tuple[int, int]] = set()
-        context = vllm_config.compilation_config.static_forward_context
         for name in layer_names:
             layer = context[name]
             if _can_use_union_attention(
@@ -894,7 +1006,9 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             for query_len in self.decode_gbsa_query_lengths
         }
         hardware_profile = get_current_hardware_profile()
-        self.reuse_decode_gbsa_metadata = hardware_profile.supports(HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE)
+        self.reuse_decode_gbsa_metadata = self.dcp_size == 1 and hardware_profile.supports(
+            HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE
+        )
         self.decode_gbsa_kv_dtype = kv_cache_spec.dtype
         self.decode_gbsa_configs: set[tuple[int, int, int, int]] = set()
         if (
@@ -931,6 +1045,53 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         ):
             raise ValueError("Invalid uniform decode batch or query length")
         return self.decode_cu_seqlens_q_buffers[query_len][: num_reqs + 1]
+
+    @staticmethod
+    def _build_dcp_prefill_tables(
+        block_table: torch.Tensor,
+        block_counts_cpu: torch.Tensor,
+        max_blocks: int,
+        dcp_size: int,
+        blocks_per_interleave: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pack only participating requests' pages, including any cached prefix.
+
+        All ranks gather the same number of pages. The resulting cache is rank-major,
+        while the sparse operator addresses blocks in global chronological order.
+        """
+        # Rank zero has the longest tail in each cyclic stripe. Pad every
+        # rank to that length so the all-gather and request offsets agree.
+        block_counts_cpu = block_counts_cpu.to(torch.int64)
+        cycle = dcp_size * blocks_per_interleave
+        counts = block_counts_cpu // cycle * blocks_per_interleave + (block_counts_cpu % cycle).clamp_max(
+            blocks_per_interleave
+        )
+        starts = counts.cumsum(0) - counts
+        requests = torch.arange(counts.numel(), device="cpu").repeat_interleave(counts)
+        pages_per_rank = requests.numel()
+        local_columns = torch.arange(pages_per_rank, device="cpu") - starts[requests]
+        device = block_table.device
+        pages = block_table[requests.to(device), local_columns.to(device)].to(torch.int64)
+
+        columns = torch.arange(max_blocks, device="cpu")
+        local_columns = columns // cycle * blocks_per_interleave + columns % blocks_per_interleave
+        owners = columns // blocks_per_interleave % dcp_size
+        compact_table = starts[:, None] + local_columns + owners * pages_per_rank
+        compact_table.masked_fill_(columns >= block_counts_cpu[:, None], 0)
+        return pages, compact_table.to(device=device, dtype=block_table.dtype)
+
+    def _dcp_decode_block_table(self, block_table: torch.Tensor) -> torch.Tensor:
+        # Each owner's local stripe backs D consecutive global stripes.
+        # MRV2 expands whole manager pages, each containing whole stripes.
+        rows, width = block_table.shape
+        if width not in self.dcp_decode_tables:
+            capacity = get_cp_max_num_reqs(self.vllm_config)
+            self.dcp_decode_tables[width] = block_table.new_empty((capacity, width * self.dcp_size))
+        expanded = self.dcp_decode_tables[width][:rows]
+        stripe = self.dcp_blocks_per_interleave
+        local_stripes = block_table.view(rows, width // stripe, 1, stripe)
+        expanded.view(rows, width // stripe, self.dcp_size, stripe).copy_(local_stripes)
+        return expanded
 
     def _prepare_decode_gbsa_metadata(
         self,
@@ -996,6 +1157,30 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         seq_lens = common_attn_metadata.seq_lens
         block_table = common_attn_metadata.block_table_tensor
         qsl_cpu = common_attn_metadata.query_start_loc_cpu
+        slot_mapping = common_attn_metadata.slot_mapping
+        pcp_context = getattr(common_attn_metadata, "pcp_context", None)
+        pcp_kv_gather = _minimax_pcp_gathers_kv(common_attn_metadata, self.dcp_size)
+        pcp_dcp_local_pages = None
+        if pcp_context is not None and self.dcp_size > 1:
+            if pcp_kv_gather:
+                # PCP fragments can have different lengths or rows on each rank.
+                # Send the same global requests' allocated pages, then read only
+                # the local fragment's causal range, including in a mixed batch.
+                group_id = common_attn_metadata.pcp_cache_group_idx
+                num_global_reqs = pcp_context.global_batch.num_reqs
+                columns = torch.arange(block_table.shape[1] * self.dcp_size, device=block_table.device)
+                pcp_dcp_local_pages, block_table = build_sfa_dcp_compact_kv_metadata(
+                    block_table,
+                    columns,
+                    self.dcp_collective_rank_order,
+                    self.block_size,
+                    self.dcp_blocks_per_interleave * self.block_size,
+                    global_dcp_block_table=pcp_context.global_block_tables[group_id][:num_global_reqs],
+                    global_dcp_num_blocks=pcp_context.global_block_table_num_blocks[group_id],
+                )
+            else:
+                # MRV2 marks the first rank's copy as the canonical write for replicated decodes.
+                slot_mapping = slot_mapping[: pcp_context.local_num_tokens]
 
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
             common_attn_metadata,
@@ -1036,17 +1221,33 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 num_decode_tokens,
                 out=cu_seqlens_q,
             )
+            prefill_table = block_table[num_decodes:prefill_end]
+            prefill_max_seq_len = common_attn_metadata.max_seq_len
+            dcp_local_pages = None
+            if self.dcp_size > 1 and active_prefills > 0:
+                if pcp_dcp_local_pages is None:
+                    dcp_local_pages, prefill_table = self._build_dcp_prefill_tables(
+                        prefill_table,
+                        prefill_block_lens_cpu,
+                        max_kv_blocks,
+                        self.dcp_size,
+                        self.dcp_blocks_per_interleave,
+                    )
+                # A longer decode in this batch has no columns in the compact
+                # prefill table. Keep the native schedule within that table.
+                prefill_max_seq_len = int(prefill_kv_lens_cpu.max().item())
             prefill_metadata = AscendMiniMaxM3SparsePrefillMetadata(
                 cu_seqlens_q=cu_seqlens_q,
                 cu_seqlens_k=prefill_cu_seqlens_k,
                 seq_lens=prefill_kv_lens,
                 context_lens=prefill_context_lens,
-                block_table=block_table[num_decodes:prefill_end],
+                block_table=prefill_table,
                 max_query_len=common_attn_metadata.max_query_len,
-                max_seq_len=common_attn_metadata.max_seq_len,
+                max_seq_len=prefill_max_seq_len,
                 total_kv_blocks=total_kv_blocks,
                 max_kv_blocks=max_kv_blocks,
                 num_union_groups=int(((prefill_query_lens_cpu + UNION_SIZE - 1) // UNION_SIZE).sum().item()),
+                dcp_local_pages=dcp_local_pages,
             )
             if self.union_gbsa_metadata_buffers:
                 cu_q_int64 = self.prefill_cu_seqlens_q_int64_buffer[: active_prefills + 1]
@@ -1075,9 +1276,12 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             query_lens_cpu = qsl_cpu[1 : num_decodes + 1] - qsl_cpu[:num_decodes]
             decode_query_len = int(query_lens_cpu[0].item())
             active_decodes = _active_decode_num_reqs(num_decodes, num_decode_tokens, decode_query_len)
+            decode_table = block_table[:num_decodes]
+            if self.dcp_size > 1 and pcp_dcp_local_pages is None:
+                decode_table = self._dcp_decode_block_table(decode_table)
             decode_metadata = AscendMiniMaxM3SparseDecodeMetadata(
                 seq_lens=seq_lens[:active_decodes],
-                block_table=block_table[:active_decodes],
+                block_table=decode_table[:active_decodes],
                 max_seq_len=common_attn_metadata.max_seq_len,
                 decode_query_len=decode_query_len,
                 cu_seqlens_q=(
@@ -1086,6 +1290,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 # Each build publishes this forward's schedules. Unsupported
                 # paths retain the existing first-layer metadata fallback.
                 gbsa_metadata_cache={} if self.reuse_decode_gbsa_metadata else None,
+                dcp_blocks_per_interleave=self.dcp_blocks_per_interleave,
             )
             if self.decode_gbsa_configs:
                 self._prepare_decode_gbsa_metadata(decode_metadata, common_attn_metadata, num_prefills=num_prefills)
@@ -1093,7 +1298,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         return AscendMiniMaxM3SparseMetadata(
             seq_lens=seq_lens,
             max_seq_len=common_attn_metadata.max_seq_len,
-            slot_mapping=common_attn_metadata.slot_mapping,
+            slot_mapping=slot_mapping,
             num_actual_tokens=num_tokens,
             num_decodes=active_decodes,
             num_decode_tokens=num_decode_tokens,
@@ -1101,10 +1306,17 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             num_prefill_tokens=num_prefill_tokens,
             prefill=prefill_metadata,
             decode=decode_metadata,
+            pcp_kv_gather=pcp_kv_gather,
+            pcp_dcp_local_pages=pcp_dcp_local_pages,
         )
 
 
 class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]):
+    supports_pcp = True
+    supports_dcp = True
+    can_return_lse_for_decode = True
+    supports_mtp_with_cp_non_trivial_interleave_size = True
+
     def __init__(
         self,
         num_heads: int,
@@ -1127,11 +1339,20 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         self.kv_cache_dtype = kv_cache_dtype
         self.topk_blocks = topk_blocks
         self.block_size = sparse_block_size
+        self.dcp = DCPImplMixin() if self.dcp_world_size > 1 else None
         self._dequant_scale: torch.Tensor | None = None
         # Load optional native backends before graph capture.
         self.use_union_attention = _can_use_union_attention(
             kv_cache_dtype, num_heads, self.num_kv_heads, head_size, sparse_block_size
         )
+
+    def _gather_dcp_prefill_cache(self, kv_cache, pages: torch.Tensor) -> torch.Tensor:
+        assert self.dcp is not None
+        key, value = _split_main_kv_cache(kv_cache)
+        packed = torch.stack((as_byte_view(key).index_select(0, pages), as_byte_view(value).index_select(0, pages)))
+        # With one page per rank, dim=1 all-gather can return a transposed
+        # view. Native PA_BBND readers expect contiguous K and V page banks.
+        return self.dcp._dcp_all_gather(packed, dim=1).contiguous().view(key.dtype)
 
     def forward(
         self,
@@ -1158,6 +1379,13 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         hd = self.head_size
         q = query[:num_tokens].view(-1, self.num_heads, hd)
         out = output[:num_tokens].view(-1, self.num_heads, hd)
+
+        dcp = self.dcp
+        if main_md.pcp_dcp_local_pages is not None:
+            # PCP segments and even request counts can differ across ranks.
+            # All ranks exchange the same history, then attend with local Q.
+            kv_cache = self._gather_dcp_prefill_cache(kv_cache, main_md.pcp_dcp_local_pages)
+            dcp = None
 
         if main_md.num_decodes > 0:
             d = main_md.decode
@@ -1192,11 +1420,16 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 cu_seqlens_q=d.cu_seqlens_q,
                 gbsa_metadata_cache=d.gbsa_metadata_cache,
                 indices_are_sorted=_USE_ASCENDC_INDEX_SCORE_DECODE or _TRITON_DECODE_SUPPORTS_SORTED_INDICES,
+                dcp=dcp,
+                dcp_blocks_per_interleave=d.dcp_blocks_per_interleave,
             )
 
         if main_md.num_prefills > 0:
             p = main_md.prefill
             assert p is not None and prefill_topk is not None
+            if dcp is not None:
+                assert p.dcp_local_pages is not None
+                kv_cache = self._gather_dcp_prefill_cache(kv_cache, p.dcp_local_pages)
             # Prefill priority: Union -> KV-gather-Q -> Q-gather-KV.
             if self.use_union_attention:
                 assert p.union_gbsa_metadata is not None

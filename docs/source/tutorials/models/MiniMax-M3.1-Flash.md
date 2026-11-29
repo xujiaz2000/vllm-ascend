@@ -327,6 +327,20 @@ The examples enable graph execution for the target model on both platforms. A3 a
 
     Expected result: `200`. Send requests to port `11223` with model name `minimax-m3.1-flash`. If startup is still in progress or fails, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails).
 
+#### Context parallelism on a 16-device A3 node
+
+For the all-sparse Flash target, replace the parallel sizes in the A3 MRV2 example with
+`--tensor-parallel-size 8 --data-parallel-size 1 --prefill-context-parallel-size 2`.
+Both configurations below use 16 devices. The Indexer keeps all token positions on each PCP rank.
+
+| Additional options | Main KV cache and decode |
+| --- | --- |
+| `--decode-context-parallel-size 1` | Each PCP rank stores the full token history for its TP heads. Decode requests are distributed across PCP ranks. |
+| `--decode-context-parallel-size 2 --block-size 128 --cp-kv-cache-interleave-size 128` | The two PCP peers holding the same TP heads split the token history and combine their attention outputs. |
+
+For DCP, choose a KV interleave that keeps each 128-token sparse block on a single rank and divides the resolved cache manager page size.
+See the [context parallelism guide](../../user_guide/feature_guide/context_parallel.md) for worker topology and graph modes.
+
 ### 5.2 Multi-Node Deployment
 
 Multi-node deployment spreads one data-parallel group across multiple hosts. Every host runs Prefill and Decode in the same engine instance (PD colocation), and the hosts join one distributed group. Both nodes use DSpark speculative decoding with seven draft tokens. Configure the host-specific values at the beginning of each node script before starting the service.

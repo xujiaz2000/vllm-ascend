@@ -42,6 +42,7 @@ from vllm.config import (
 )
 from vllm.distributed import (
     get_ep_group,
+    get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
@@ -97,6 +98,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from vllm_ascend.attention.context_parallel.sfa_dcp_utils import as_byte_view
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -379,14 +381,25 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         assert isinstance(main_meta, AscendMiniMaxM3SparseMetadata)
         assert isinstance(index_meta, AscendMiniMaxM3IndexerMetadata)
 
-        from vllm_ascend.device.device_op import DeviceOperator
-
         key_cache, value_cache = self.kv_cache
+        idx_cache = self.indexer.index_cache.kv_cache
+        if isinstance(idx_cache, (tuple, list)):
+            idx_cache = idx_cache[0]
         num_tokens = main_meta.num_actual_tokens
-        k_insert = key[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
-        v_insert = value[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
-        k_insert = _cast_for_cache(k_insert, key_cache)
-        v_insert = _cast_for_cache(v_insert, value_cache)
+        if main_meta.pcp_kv_gather:
+            # Exchange only the prepared cache rows. Queries stay with their
+            # dual-chunk segments; both caches have receiver-specific slots.
+            group = get_pcp_group()
+            local_rows = main_meta.slot_mapping.numel() // group.world_size
+            rows = (key[:local_rows], value[:local_rows], index_key[:local_rows])
+            caches = (key_cache, value_cache, idx_cache)
+            packed = [as_byte_view(_cast_for_cache(row, cache)).flatten(1) for row, cache in zip(rows, caches)]
+            gathered = group.all_gather(torch.cat(packed, dim=-1), dim=0)
+            parts = gathered.split([row.shape[-1] for row in packed], dim=-1)
+            key, value, index_key = [part.contiguous().view(cache.dtype) for part, cache in zip(parts, caches)]
+            num_tokens = gathered.shape[0]
+        k_insert = _cast_for_cache(key[:num_tokens].view(-1, self.num_kv_heads, self.head_dim), key_cache)
+        v_insert = _cast_for_cache(value[:num_tokens].view(-1, self.num_kv_heads, self.head_dim), value_cache)
         DeviceOperator.reshape_and_cache(
             k_insert,
             v_insert,
@@ -395,9 +408,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             main_meta.slot_mapping[:num_tokens],
         )
 
-        idx_cache = self.indexer.index_cache.kv_cache
-        if isinstance(idx_cache, (tuple, list)):
-            idx_cache = idx_cache[0]
         _scatter_index_cache(
             idx_cache,
             index_key[:num_tokens],
@@ -407,11 +417,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     def _sparse_prepare(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
+        qkv: torch.Tensor,
+        index_qk: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        qkv, _ = self.qkv_proj(hidden_states)
         main_qkv_size = self.q_size + 2 * self.kv_size
-        if self.indexer_proj is None:
+        if index_qk is None:
             main_qkv = qkv.narrow(-1, 0, main_qkv_size)
             index_q = qkv.narrow(-1, main_qkv_size, self.index_q_size)
             index_k = qkv.narrow(
@@ -421,7 +431,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             )
         else:
             main_qkv = qkv
-            index_qk, _ = self.indexer_proj(hidden_states)
             index_q, index_k = index_qk.split(
                 [self.index_q_size, self.idx_head_dim],
                 dim=-1,
@@ -508,12 +517,16 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         attn_output: torch.Tensor,
         index_qk: torch.Tensor | None = None,
     ) -> None:
-        # Lazy-load Triton only for the supported NPU path. Cache access stays
-        # inside the opaque attention op, like _run_sparse_attention.
-        from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
-
         metadata = get_forward_context().attn_metadata
         main_meta = metadata[self.layer_name]
+        if main_meta.pcp_kv_gather:
+            # The fused kernel writes rank-local rows directly. PCP cache
+            # exchange must happen after RoPE and before either cache write.
+            self._run_sparse_attention(*self._sparse_prepare(positions, qkv, index_qk), attn_output)
+            return
+
+        from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
+
         index_meta = metadata[self.indexer.index_cache.prefix]
         key_cache, value_cache = self.kv_cache
         index_cache = self.indexer.index_cache.kv_cache
@@ -547,14 +560,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        qkv, _ = self.qkv_proj(hidden_states)
+        index_qk = self.indexer_proj(hidden_states)[0] if self.indexer_proj is not None else None
         if self._can_fuse_sparse_prepare(positions, hidden_states):
-            qkv, _ = self.qkv_proj(hidden_states)
-            index_qk = self.indexer_proj(hidden_states)[0] if self.indexer_proj is not None else None
             attn_out = hidden_states.new_empty((hidden_states.shape[0], self.q_size))
             torch.ops.vllm.minimax_m3_fused_sparse_forward(qkv, positions, attn_out, self.layer_name, index_qk)
             projected, _ = self.o_proj(attn_out)
             return projected
-        q, k, v, index_q, index_k = self._sparse_prepare(positions, hidden_states)
+        q, k, v, index_q, index_k = self._sparse_prepare(positions, qkv, index_qk)
         attn_out = torch.empty_like(q)
         torch.ops.vllm.minimax_m3_sparse_forward(
             q,
