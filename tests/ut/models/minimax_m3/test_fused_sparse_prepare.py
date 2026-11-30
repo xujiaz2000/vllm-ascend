@@ -299,14 +299,28 @@ def make_overlap_layer_and_context():
     return layer, SimpleNamespace(attn_metadata={"main": md, "index": md})
 
 
-def test_allgather_wait_follows_main_prepare_and_precedes_score_consumption():
+@pytest.mark.parametrize(("tp", "packed"), [(4, False), (2, True), (4, True), (8, True)])
+def test_allgather_wait_follows_main_prepare_and_precedes_score_consumption(tp, packed):
     layer, context = make_overlap_layer_and_context()
     context.attn_metadata["index"].num_decode_tokens = 4
+    layer.num_heads = 64 // tp
+    layer.num_kv_heads = layer.num_idx_heads = max(1, 4 // tp)
+    layer.q_size = layer.num_heads * 128
+    layer.kv_size = layer.index_q_size = layer.num_idx_heads * 128
+    main_width = layer.q_size + 2 * layer.kv_size
+    index_width = layer.index_q_size + 128
     order = []
-    layer.indexer_proj.side_effect = lambda _: (order.append("index_projection") or torch.empty(4, 256), None)
-    layer.qkv_proj.side_effect = lambda _: (order.append("main_projection") or torch.empty(4, 2304), None)
+    projection = torch.empty(4, main_width + index_width if packed else main_width)
+    layer.qkv_proj.side_effect = lambda _: (order.append("qkv_projection") or projection, None)
+    if packed:
+        layer.indexer_proj = None
+    else:
+        layer.indexer_proj.side_effect = lambda _: (
+            order.append("index_projection") or torch.empty(4, index_width),
+            None,
+        )
     work = SimpleNamespace(wait=Mock(side_effect=lambda: order.append("wait")))
-    gathered = torch.empty(12, 1, 128)
+    gathered = torch.empty(3 * tp, layer.num_idx_heads, 128)
     layer.indexer.impl.decode_dcp.side_effect = lambda *a, **kw: (order.append("score") or "topk", "counts")
     layer.impl.forward.side_effect = lambda *a: order.append("attention")
     module = "vllm_ascend.ops.triton.msa.minimax_dcp_prepare"
@@ -314,43 +328,50 @@ def test_allgather_wait_follows_main_prepare_and_precedes_score_consumption():
         patch("vllm_ascend.models.minimax_m3.minimax_m3.get_forward_context", return_value=context),
         patch(
             "vllm_ascend.models.minimax_m3.minimax_m3.get_tp_group",
-            return_value=SimpleNamespace(world_size=4, rank_in_group=2),
+            return_value=SimpleNamespace(world_size=tp, rank_in_group=tp - 1),
         ),
         patch(
             module + ".minimax_dcp_index_prepare",
-            side_effect=lambda *a: order.append("index_prepare") or torch.empty(4, 128),
-        ),
+            side_effect=lambda *a: order.append("index_prepare") or torch.empty(4, layer.index_q_size),
+        ) as index_prepare,
         patch(
             module + ".minimax_dcp_main_prepare",
-            side_effect=lambda *a: order.append("main_prepare") or torch.empty(4, 2048),
-        ),
+            side_effect=lambda *a: order.append("main_prepare") or torch.empty(4, layer.q_size),
+        ) as main_prepare,
         patch(
             "vllm_ascend.models.minimax_m3.minimax_m3.all_gather_async",
             side_effect=lambda *a: (order.append("gather") or gathered, work),
         ) as gather,
     ):
-        MiniMaxM3SparseAttention._run_dcp_overlap(layer, torch.empty(4, 6144), torch.arange(4), torch.empty(4, 2048))
-    assert order == [
-        "index_projection",
-        "index_prepare",
-        "gather",
-        "main_projection",
-        "main_prepare",
-        "wait",
-        "score",
-        "attention",
-    ]
+        MiniMaxM3SparseAttention._run_dcp_overlap(
+            layer, torch.empty(4, 6144), torch.arange(4), torch.empty(4, layer.q_size)
+        )
+    if packed:
+        assert order[:3] == ["qkv_projection", "index_prepare", "gather"]
+        main_qkv, index_qk = main_prepare.call_args.args[0], index_prepare.call_args.args[0]
+        assert main_qkv.shape == (4, main_width) and index_qk.shape == (4, index_width)
+        assert main_qkv.data_ptr() == projection.data_ptr()
+        assert index_qk.data_ptr() == projection[:, main_width:].data_ptr()
+        assert main_qkv.stride() == index_qk.stride() == projection.stride()
+    else:
+        assert order[:4] == ["index_projection", "index_prepare", "gather", "qkv_projection"]
+    assert order[-4:] == ["main_prepare", "wait", "score", "attention"]
+    layer.qkv_proj.assert_called_once()
     # Padding queries are excluded from communication, while main prepare retains them.
-    assert gather.call_args.args[0].shape == (3, 1, 128)
+    assert gather.call_args.args[0].shape == (3, layer.num_idx_heads, 128)
     query, metadata = layer.indexer.impl.decode_dcp.call_args.args
-    assert query.shape == (4, 3, 1, 128) and query.data_ptr() == gathered.data_ptr()
+    assert query.shape == (tp, 3, layer.num_idx_heads, 128) and query.data_ptr() == gathered.data_ptr()
     assert metadata is context.attn_metadata["index"]
     work.wait.assert_called_once()
 
 
 @pytest.mark.parametrize("mode", ["prefill", "mixed", "empty", "profile"])
-def test_non_decode_batches_keep_original_fused_path(mode):
+@pytest.mark.parametrize("packed", [False, True])
+def test_non_decode_batches_keep_original_fused_path(mode, packed):
     layer, context = make_overlap_layer_and_context()
+    if packed:
+        layer.qkv_proj.return_value = (torch.empty(4, 2560), None)
+        layer.indexer_proj = None
     md = context.attn_metadata["index"]
     if mode in ("prefill", "mixed"):
         md.num_prefills = 1
@@ -368,9 +389,13 @@ def test_non_decode_batches_keep_original_fused_path(mode):
     ):
         MiniMaxM3SparseAttention._run_dcp_overlap(layer, torch.empty(4, 6144), torch.arange(4), output)
     layer.qkv_proj.assert_called_once()
-    layer.indexer_proj.assert_called_once()
+    if not packed:
+        layer.indexer_proj.assert_called_once()
     if mode == "profile":
         assert torch.count_nonzero(output) == 0
         layer._run_fused_sparse_attention.assert_not_called()
     else:
         layer._run_fused_sparse_attention.assert_called_once()
+        qkv, _, _, index_qk = layer._run_fused_sparse_attention.call_args.args
+        assert qkv is layer.qkv_proj.return_value[0]
+        assert index_qk is (None if packed else layer.indexer_proj.return_value[0])

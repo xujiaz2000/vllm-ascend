@@ -1546,6 +1546,7 @@ def test_scatter_index_cache_keeps_legacy_op_off_a5(_mock_device_type: MagicMock
     assert torch.equal(actual_updates, updates)
 
 
+@pytest.mark.parametrize("index_quant", ["int8", "w8a8"])
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.logger.warning")
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.AscendMiniMaxM3Indexer")
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.AscendMiniMaxM3IndexerLinear")
@@ -1558,7 +1559,7 @@ def test_scatter_index_cache_keeps_legacy_op_off_a5(_mock_device_type: MagicMock
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.QKVParallelLinear")
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.AscendMiniMaxM3QKVParallelLinearWithIndexer")
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.get_tensor_model_parallel_world_size", return_value=1)
-def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
+def test_sparse_attention_uses_quantized_projection_layout_with_dcp_overlap(
     _mock_tp_size: MagicMock,
     mock_fused_qkv_linear: MagicMock,
     mock_qkv_linear: MagicMock,
@@ -1571,6 +1572,7 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
     mock_indexer_linear: MagicMock,
     mock_indexer: MagicMock,
     _mock_logger_warning: MagicMock,
+    index_quant: str,
 ) -> None:
     mock_qkv_linear.return_value = SimpleNamespace(name="split_qkv")
     mock_fused_qkv_linear.return_value = SimpleNamespace(name="fused_qkv")
@@ -1589,7 +1591,7 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
     mock_kv_dtype.return_value = torch.bfloat16
     mock_sparse_impl.return_value = SimpleNamespace(name="impl")
     split_indexer_proj = SimpleNamespace(name="indexer_proj")
-    runtime_indexer = SimpleNamespace(name="runtime_indexer", index_cache=SimpleNamespace(overlap=False))
+    runtime_indexer = SimpleNamespace(name="runtime_indexer", index_cache=SimpleNamespace(overlap=True))
     mock_indexer_linear.return_value = split_indexer_proj
     mock_indexer.return_value = runtime_indexer
     quant_config = SimpleNamespace(
@@ -1597,8 +1599,8 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
             "model.layers.0.self_attn.q_proj.weight": "w8a8",
             "model.layers.0.self_attn.k_proj.weight": "w8a8",
             "model.layers.0.self_attn.v_proj.weight": "w8a8",
-            "model.layers.0.self_attn.index_q_proj.weight": "int8",
-            "model.layers.0.self_attn.index_k_proj.weight": "int8",
+            "model.layers.0.self_attn.index_q_proj.weight": index_quant,
+            "model.layers.0.self_attn.index_k_proj.weight": index_quant,
         },
         packed_modules_mapping={},
     )
@@ -1620,19 +1622,22 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
         },
     )
 
-    assert layer._use_fused_qkv_indexer is False
-    assert layer.qkv_proj.name == "split_qkv"
-    assert layer.indexer_proj is split_indexer_proj
+    packed = index_quant == "w8a8"
+    assert layer._use_fused_qkv_indexer is packed
+    assert layer.qkv_proj.name == ("fused_qkv" if packed else "split_qkv")
+    assert layer.indexer_proj is (None if packed else split_indexer_proj)
+    assert layer.dcp_overlap
     assert layer.indexer is runtime_indexer
     assert quant_config.packed_modules_mapping["qkv_proj"] == [
         "q_proj",
         "k_proj",
         "v_proj",
     ]
-    assert quant_config.packed_modules_mapping["indexer_proj"] == [
-        "index_q_proj",
-        "index_k_proj",
-    ]
+    if not packed:
+        assert quant_config.packed_modules_mapping["indexer_proj"] == [
+            "index_q_proj",
+            "index_k_proj",
+        ]
 
 
 def test_indexer_linear_weight_loader_uses_first_index_k_shard_for_all_ranks() -> None:

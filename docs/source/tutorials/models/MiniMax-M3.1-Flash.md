@@ -341,11 +341,12 @@ BF16 Indexer storage, a head dimension of 128 and a block size of 128 tokens. Ma
 At TP8 each rank stores 16 of the 128 index keys per page.
 
 Index Q projection weights follow the local TP heads. During decode, each rank
-gathers the projected queries before scoring its own Index K shard. To overlap
-this AllGather with the main QKV projection, normalization, RoPE and cache writes,
-add `"enable_minimax_m3_indexer_dcp_overlap": true` on the Decode service.
-The overlap path runs on pure BF16 decode steps with PCP1 and separate main and
-Indexer projections. Other batches use the original scheduling.
+gathers the projected queries before scoring its own Index K shard. Set
+`"enable_minimax_m3_indexer_dcp_overlap": true` on the Decode service to overlap
+this AllGather with main Q/K normalization, RoPE and K/V cache writes on pure
+BF16 decode steps with PCP1. With separate main and Indexer projections, the
+main QKV projection also runs during the AllGather. Models with a combined
+projection run that projection once before the AllGather.
 
 For disaggregated MRV2 serving, use `MooncakeConnectorV2` in its default pull mode
 (or `MooncakePullConnector`) and enable Indexer DCP on both Prefill and Decode.

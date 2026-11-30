@@ -351,7 +351,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             kv_cache_torch_dtype=self.kv_cache_torch_dtype,
         )
 
-        self.dcp_overlap = self.indexer.index_cache.overlap and self.indexer_proj is not None
+        self.dcp_overlap = self.indexer.index_cache.overlap
 
         compilation_config = vllm_config.compilation_config
         if self.layer_name in compilation_config.static_forward_context:
@@ -575,7 +575,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
 
     def _run_dcp_overlap(self, hidden_states: torch.Tensor, positions: torch.Tensor, attn_output: torch.Tensor) -> None:
-        """Hide index Q AllGather behind main QKV projection and fused cache writes."""
+        """Overlap Index Q AllGather with main QKV preparation during decode."""
         from vllm_ascend.ops.triton.msa.minimax_dcp_prepare import (
             minimax_dcp_index_prepare,
             minimax_dcp_main_prepare,
@@ -587,7 +587,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             # Preserve profiling, prefill and mixed-batch behavior and the
             # original combined prepare kernel. No extra collective is issued.
             qkv, _ = self.qkv_proj(hidden_states)
-            index_qk, _ = self.indexer_proj(hidden_states)
+            index_qk = self.indexer_proj(hidden_states)[0] if self.indexer_proj is not None else None
             if index_meta is None:
                 attn_output.zero_()
             else:
@@ -599,7 +599,15 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         index_cache = self.indexer.index_cache.kv_cache
         if isinstance(index_cache, (tuple, list)):
             index_cache = index_cache[0]
-        index_qk, _ = self.indexer_proj(hidden_states)
+        qkv = None
+        if self.indexer_proj is None:
+            packed, _ = self.qkv_proj(hidden_states)
+            # Both prepare kernels accept the original row stride.
+            qkv, index_qk = packed.split(
+                (self.q_size + 2 * self.kv_size, self.index_q_size + self.idx_head_dim), dim=-1
+            )
+        else:
+            index_qk, _ = self.indexer_proj(hidden_states)
         index_query = minimax_dcp_index_prepare(
             index_qk,
             self.rotary_emb.cos_sin_cache,
@@ -620,7 +628,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         num_decode_tokens = min(index_meta.num_actual_tokens, index_meta.num_decode_tokens)
         decode_query = index_query[:num_decode_tokens].view(-1, self.num_idx_heads, self.idx_head_dim).contiguous()
         gathered_query, work = all_gather_async(decode_query, group)
-        qkv, _ = self.qkv_proj(hidden_states)
+        if qkv is None:
+            qkv, _ = self.qkv_proj(hidden_states)
         key_cache, value_cache = self.kv_cache
         query = minimax_dcp_main_prepare(
             qkv,

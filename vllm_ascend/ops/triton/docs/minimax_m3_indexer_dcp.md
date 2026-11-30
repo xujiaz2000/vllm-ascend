@@ -17,7 +17,10 @@ the four distinct Indexer query heads occupy eight rank slots, with adjacent ran
 holding the same head. ReduceScatter returns one head to each rank.
 
 With `enable_minimax_m3_indexer_dcp_overlap`, eligible decode steps start a TP
-Index Q AllGather before the main projection and wait before scoring. The scorer
+Index Q AllGather after Indexer preparation. Main Q/K normalization, RoPE and
+K/V cache writes run before the wait for scoring. An independent main QKV
+projection runs in the same window. With a combined projection, the two
+prepare kernels read views of its single output using the original row stride. The scorer
 consumes the rank-major `[TP, tokens, local_heads, 128]` buffer directly. MAX
 ReduceScatter and TopK run after scoring. The split preparation and rank-major
 scoring follow [vllm-ascend PR #21669](https://github.com/vllm-project/vllm-ascend/pull/21669).
