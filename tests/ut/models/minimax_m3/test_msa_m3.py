@@ -317,6 +317,14 @@ def _make_indexer_builder(
     )
 
 
+def test_indexer_overlap_requires_sharded_cache(monkeypatch):
+    config = _make_vllm_config()
+    config.additional_config = {"enable_minimax_m3_indexer_dcp_overlap": True}
+    monkeypatch.setattr(msa_m3_module, "get_current_vllm_config", lambda: config)
+    with pytest.raises(ValueError, match="overlap requires enable_minimax_m3_indexer_dcp"):
+        AscendMiniMaxM3IndexerCache(128, "index_cache")
+
+
 @pytest.mark.parametrize("tp", [2, 4, 8])
 def test_pcp_sharded_indexer_reads_local_segments_and_keeps_write_slots(tp, monkeypatch, mock_gbsa_ops):
     device = torch.device("cpu")
@@ -1581,7 +1589,7 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
     mock_kv_dtype.return_value = torch.bfloat16
     mock_sparse_impl.return_value = SimpleNamespace(name="impl")
     split_indexer_proj = SimpleNamespace(name="indexer_proj")
-    runtime_indexer = SimpleNamespace(name="runtime_indexer")
+    runtime_indexer = SimpleNamespace(name="runtime_indexer", index_cache=SimpleNamespace(overlap=False))
     mock_indexer_linear.return_value = split_indexer_proj
     mock_indexer.return_value = runtime_indexer
     quant_config = SimpleNamespace(

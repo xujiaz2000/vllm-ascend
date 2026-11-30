@@ -340,6 +340,13 @@ This option supports TP2, TP4 and TP8. Prefill uses CANN `MsaIndexScore` and req
 BF16 Indexer storage, a head dimension of 128 and a block size of 128 tokens. Main K/V stays head-parallel.
 At TP8 each rank stores 16 of the 128 index keys per page.
 
+Index Q projection weights follow the local TP heads. During decode, each rank
+gathers the projected queries before scoring its own Index K shard. To overlap
+this AllGather with the main QKV projection, normalization, RoPE and cache writes,
+add `"enable_minimax_m3_indexer_dcp_overlap": true` on the Decode service.
+The overlap path runs on pure BF16 decode steps with PCP1 and separate main and
+Indexer projections. Other batches use the original scheduling.
+
 For disaggregated MRV2 serving, use `MooncakeConnectorV2` in its default pull mode
 (or `MooncakePullConnector`) and enable Indexer DCP on both Prefill and Decode.
 Both services must use the same TP size. At TP4, each Decode rank pulls its 8 KiB

@@ -744,6 +744,7 @@ class AscendConfig:
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     # Store one token-interleaved MiniMax M3 index-key shard per TP rank.
     enable_minimax_m3_indexer_dcp: bool = False
+    enable_minimax_m3_indexer_dcp_overlap: bool = False
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----

@@ -128,7 +128,8 @@ def _gather_index_shard_scores(
     table_stride,
     table_width,
     tokens,
-    HEADS: tl.constexpr,
+    LOCAL_HEADS: tl.constexpr,
+    RANK_MAJOR: tl.constexpr,
     query_len,
     width,
     SIZE: tl.constexpr,
@@ -137,13 +138,16 @@ def _gather_index_shard_scores(
     TILE: tl.constexpr,
     CAUSAL: tl.constexpr,
 ):
-    # GEMM rows flatten (token, head). Select only this request's physical
-    # pages, then mask interleaved positions before taking the block maximum.
+    # Map flattened GEMM rows back to the token and ReduceScatter head slot.
+    # HCCL writes [rank, token, local_head] directly into the GEMM input.
     program = tl.program_id(0)
     row = program // block_tiles
     absolute_row = row_start + row
-    token = absolute_row // HEADS
-    head = absolute_row % HEADS
+    token = absolute_row // LOCAL_HEADS
+    head = absolute_row % LOCAL_HEADS
+    if RANK_MAJOR:
+        head += token // tokens * LOCAL_HEADS
+        token = token % tokens
     request = token // query_len
     columns = program % block_tiles * TILE + tl.arange(0, TILE)
     lane = tl.arange(0, INDEX_BLOCK_SIZE // SIZE)
@@ -175,6 +179,8 @@ def index_shard_scores(
 ) -> torch.Tensor:
     """Score the compact pool with GEMM, then gather each request's block maxima.
 
+    Queries can be [token, head, dim] or the contiguous AllGather result
+    [rank, token, local_head, dim]. Both produce [head, token, block] scores.
     FP32 GEMM tiles are bounded to MAX_GEMM_QUERY_ROWS; keys are never expanded
     to logical 128-token pages. Dense storage is a view; padded/strided storage
     may need a compact copy. FP16 score storage matches CANN's BF16 QK precision
@@ -182,8 +188,12 @@ def index_shard_scores(
     """
     if size not in (2, 4, 8) or not 0 <= rank < size:
         raise ValueError("M3 index scores require TP2/TP4/TP8 and a valid shard rank")
-    if query.ndim != 3 or cache.ndim != 3 or block_table.ndim != 2 or seq_lens.ndim != 1:
-        raise ValueError("M3 index scores require rank-3 queries/cache, rank-2 table and rank-1 lengths")
+    if query.ndim not in (3, 4) or cache.ndim != 3 or block_table.ndim != 2 or seq_lens.ndim != 1:
+        raise ValueError("M3 index scores require rank-3/4 queries, rank-3 cache, rank-2 table and rank-1 lengths")
+    rank_major = query.ndim == 4
+    if rank_major and query.shape[0] != size:
+        raise ValueError("Gathered M3 index queries must include every TP rank")
+    tokens, local_heads = query.shape[-3:-1]
     if block_table.dtype not in (torch.int32, torch.int64) or seq_lens.dtype not in (torch.int32, torch.int64):
         raise ValueError("M3 index scores require int32/int64 block tables and lengths")
     if block_table.stride(1) != 1 or not seq_lens.is_contiguous():
@@ -194,12 +204,13 @@ def index_shard_scores(
         raise ValueError("M3 compact index scores require BF16 queries and keys")
     if cache.shape[1:] != (128 // size, 128) or query.shape[-1] != 128:
         raise ValueError("M3 compact index scores require 128-wide keys and compact 128-token pages")
-    if query_len <= 0 or query.shape[0] != seq_lens.numel() * query_len:
+    if query_len <= 0 or tokens != seq_lens.numel() * query_len:
         raise ValueError("M3 compact index scores require uniform decode query lengths")
     if block_table.shape[0] != seq_lens.numel():
         raise ValueError("M3 compact index scores require one block table per sequence")
     width = triton.cdiv(block_table.shape[1], SCORE_ALIGNMENT) * SCORE_ALIGNMENT
-    scores = torch.empty((query.shape[1], query.shape[0], width), dtype=torch.float16, device=query.device)
+    heads = local_heads * size if rank_major else local_heads
+    scores = torch.empty((heads, tokens, width), dtype=torch.float16, device=query.device)
     if scores.numel() == 0:
         return scores
     queries = query.reshape(-1, 128).contiguous()
@@ -219,8 +230,9 @@ def index_shard_scores(
             raw.stride(0),
             block_table.stride(0),
             block_table.shape[1],
-            query.shape[0],
-            query.shape[1],
+            tokens,
+            local_heads,
+            rank_major,
             query_len,
             width,
             size,

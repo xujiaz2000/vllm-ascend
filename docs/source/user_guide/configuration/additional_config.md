@@ -38,6 +38,7 @@ The following table lists additional configuration options available in vLLM Asc
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `enable_minimax_m3_indexer_dcp` | bool | `False` | Shard BF16 MiniMax M3 Indexer keys within each TP group. See [MiniMax-M3.1-Flash](../../tutorials/models/MiniMax-M3.1-Flash.md#pcp-and-indexer-context-sharding). |
+| `enable_minimax_m3_indexer_dcp_overlap` | bool | `False` | Overlap the Index Q AllGather with main QKV preparation during eligible pure decode steps. Requires `enable_minimax_m3_indexer_dcp`. |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `kv_trace`                  | dict | `{}`    | Per-engine KV cache address diagnostics for Model Runner V2. `enabled` defaults to `false`; `action` accepts `"log"` (default) or `"raise"`. See [KV Trace](../feature_guide/kv_trace.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |

@@ -70,6 +70,7 @@ def test_fused_forward_skips_materialized_prepare_and_insert():
     qkv = torch.randn(4, 1536, dtype=torch.bfloat16)
     positions = torch.arange(4)
     layer = SimpleNamespace(
+        dcp_overlap=False,
         _can_fuse_sparse_prepare=Mock(return_value=True),
         qkv_proj=Mock(return_value=(qkv, None)),
         indexer_proj=None,
@@ -113,6 +114,7 @@ def test_separate_index_projection_uses_fusion_without_concatenation():
     index_qk = torch.randn(4, 256, dtype=torch.bfloat16)
     positions = torch.arange(4)
     layer = SimpleNamespace(
+        dcp_overlap=False,
         _can_fuse_sparse_prepare=Mock(return_value=True),
         qkv_proj=Mock(return_value=(qkv, None)),
         indexer_proj=Mock(return_value=(index_qk, None)),
@@ -250,3 +252,125 @@ def test_pcp_exchanges_all_cache_rows_before_index_ownership(index_shards, local
     assert torch.equal(index_write.call_args.args[2], index_slots)
     if index_shards > 1:
         assert index_write.call_args.args[3:] == (index_shards, 1)
+
+
+def test_overlap_forward_keeps_projections_inside_opaque_op():
+    hidden, positions = torch.empty(4, 6144), torch.arange(4)
+    layer = SimpleNamespace(
+        dcp_overlap=True,
+        _can_fuse_sparse_prepare=Mock(return_value=True),
+        qkv_proj=Mock(side_effect=AssertionError("projection escaped overlap op")),
+        indexer_proj=Mock(side_effect=AssertionError("projection escaped overlap op")),
+        q_size=2048,
+        layer_name="main",
+        o_proj=Mock(side_effect=lambda x: (x, None)),
+    )
+    with patch.object(torch.ops.vllm, "minimax_m3_dcp_overlap_forward") as op:
+        output = MiniMaxM3SparseAttention.forward(layer, positions, hidden)
+    op.assert_called_once_with(hidden, positions, output, "main")
+    assert output.shape == (4, 2048)
+
+
+def make_overlap_layer_and_context():
+    norm = SimpleNamespace(weight=torch.zeros(128), variance_epsilon=1e-6)
+    cache = SimpleNamespace(prefix="index", kv_cache=(torch.empty(2, 32, 128),))
+    layer = SimpleNamespace(
+        layer_name="main",
+        num_idx_heads=1,
+        idx_head_dim=128,
+        num_heads=16,
+        num_kv_heads=1,
+        q_norm=norm,
+        k_norm=norm,
+        index_q_norm=norm,
+        index_k_norm=norm,
+        rotary_emb=SimpleNamespace(cos_sin_cache=torch.empty(32, 64)),
+        kv_cache=(torch.empty(2, 128, 1, 128), torch.empty(2, 128, 1, 128)),
+        qkv_proj=Mock(return_value=(torch.empty(4, 2304), None)),
+        indexer_proj=Mock(return_value=(torch.empty(4, 256), None)),
+        indexer=SimpleNamespace(
+            index_cache=cache, impl=SimpleNamespace(decode_dcp=Mock(return_value=("topk", "counts")))
+        ),
+        impl=SimpleNamespace(forward=Mock()),
+        _run_fused_sparse_attention=Mock(),
+    )
+    slots = torch.tensor([1, 2, 3])
+    md = SimpleNamespace(num_prefills=0, num_decodes=3, num_decode_tokens=3, num_actual_tokens=3, slot_mapping=slots)
+    return layer, SimpleNamespace(attn_metadata={"main": md, "index": md})
+
+
+def test_allgather_wait_follows_main_prepare_and_precedes_score_consumption():
+    layer, context = make_overlap_layer_and_context()
+    context.attn_metadata["index"].num_decode_tokens = 4
+    order = []
+    layer.indexer_proj.side_effect = lambda _: (order.append("index_projection") or torch.empty(4, 256), None)
+    layer.qkv_proj.side_effect = lambda _: (order.append("main_projection") or torch.empty(4, 2304), None)
+    work = SimpleNamespace(wait=Mock(side_effect=lambda: order.append("wait")))
+    gathered = torch.empty(12, 1, 128)
+    layer.indexer.impl.decode_dcp.side_effect = lambda *a, **kw: (order.append("score") or "topk", "counts")
+    layer.impl.forward.side_effect = lambda *a: order.append("attention")
+    module = "vllm_ascend.ops.triton.msa.minimax_dcp_prepare"
+    with (
+        patch("vllm_ascend.models.minimax_m3.minimax_m3.get_forward_context", return_value=context),
+        patch(
+            "vllm_ascend.models.minimax_m3.minimax_m3.get_tp_group",
+            return_value=SimpleNamespace(world_size=4, rank_in_group=2),
+        ),
+        patch(
+            module + ".minimax_dcp_index_prepare",
+            side_effect=lambda *a: order.append("index_prepare") or torch.empty(4, 128),
+        ),
+        patch(
+            module + ".minimax_dcp_main_prepare",
+            side_effect=lambda *a: order.append("main_prepare") or torch.empty(4, 2048),
+        ),
+        patch(
+            "vllm_ascend.models.minimax_m3.minimax_m3.all_gather_async",
+            side_effect=lambda *a: (order.append("gather") or gathered, work),
+        ) as gather,
+    ):
+        MiniMaxM3SparseAttention._run_dcp_overlap(layer, torch.empty(4, 6144), torch.arange(4), torch.empty(4, 2048))
+    assert order == [
+        "index_projection",
+        "index_prepare",
+        "gather",
+        "main_projection",
+        "main_prepare",
+        "wait",
+        "score",
+        "attention",
+    ]
+    # Padding queries are excluded from communication, while main prepare retains them.
+    assert gather.call_args.args[0].shape == (3, 1, 128)
+    query, metadata = layer.indexer.impl.decode_dcp.call_args.args
+    assert query.shape == (4, 3, 1, 128) and query.data_ptr() == gathered.data_ptr()
+    assert metadata is context.attn_metadata["index"]
+    work.wait.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["prefill", "mixed", "empty", "profile"])
+def test_non_decode_batches_keep_original_fused_path(mode):
+    layer, context = make_overlap_layer_and_context()
+    md = context.attn_metadata["index"]
+    if mode in ("prefill", "mixed"):
+        md.num_prefills = 1
+    if mode in ("prefill", "empty"):
+        md.num_decodes = 0
+    if mode == "profile":
+        context.attn_metadata = None
+    output = torch.ones(4, 2048)
+    with (
+        patch("vllm_ascend.models.minimax_m3.minimax_m3.get_forward_context", return_value=context),
+        patch(
+            "vllm_ascend.models.minimax_m3.minimax_m3.all_gather_async",
+            side_effect=AssertionError("unexpected gather"),
+        ),
+    ):
+        MiniMaxM3SparseAttention._run_dcp_overlap(layer, torch.empty(4, 6144), torch.arange(4), output)
+    layer.qkv_proj.assert_called_once()
+    layer.indexer_proj.assert_called_once()
+    if mode == "profile":
+        assert torch.count_nonzero(output) == 0
+        layer._run_fused_sparse_attention.assert_not_called()
+    else:
+        layer._run_fused_sparse_attention.assert_called_once()

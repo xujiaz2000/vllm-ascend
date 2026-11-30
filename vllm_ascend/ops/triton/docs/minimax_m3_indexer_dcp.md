@@ -16,7 +16,11 @@ The scorer handles one or more query tokens per decode request and graph padding
 the four distinct Indexer query heads occupy eight rank slots, with adjacent rank pairs
 holding the same head. ReduceScatter returns one head to each rank.
 
-The synchronous implementation derives from [vllm-ascend PR #21669](https://github.com/vllm-project/vllm-ascend/pull/21669).
+With `enable_minimax_m3_indexer_dcp_overlap`, eligible decode steps start a TP
+Index Q AllGather before the main projection and wait before scoring. The scorer
+consumes the rank-major `[TP, tokens, local_heads, 128]` buffer directly. MAX
+ReduceScatter and TopK run after scoring. The split preparation and rank-major
+scoring follow [vllm-ascend PR #21669](https://github.com/vllm-project/vllm-ascend/pull/21669).
 The single-card tests check scattered keys against an interleaved reference and compare block scores
 against an independent reference. Distributed tests check HCCL AllGather and MAX ReduceScatter
 with eager execution and graph replay.
