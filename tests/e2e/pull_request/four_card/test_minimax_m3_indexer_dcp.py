@@ -26,10 +26,8 @@ def _worker(rank, size, rendezvous, capture):
     dist.init_process_group("hccl", init_method=rendezvous, rank=rank, world_size=size, timeout=timedelta(seconds=180))
     group = SimpleNamespace(world_size=size, device_group=dist.group.WORLD)
 
-    def run(local_query, gathered, local_keys, table, lengths, query_len):
-        dist.all_gather(gathered, local_query)
-        full_query = torch.cat(gathered, dim=1)
-        scores = index_shard_scores(full_query, local_keys, table, lengths, query_len, size, rank)
+    def run(query, local_keys, table, lengths, query_len):
+        scores = index_shard_scores(query, local_keys, table, lengths, query_len, size, rank)
         return reduce_scatter_index_scores(scores, group)
 
     try:
@@ -44,11 +42,9 @@ def _worker(rank, size, rendezvous, capture):
             # adjacent ranks one replica, but each rank owns different keys.
             local_heads = max(1, query.shape[1] // size)
             first_head = rank * query.shape[1] // size
-            local_query = query[:, first_head : first_head + local_heads].contiguous()
             local_keys = full[:, rank::size].contiguous()
-            gathered = [torch.empty_like(local_query) for _ in range(size)]
 
-            run_case = partial(run, local_query, gathered, local_keys, table, lengths, query_len)
+            run_case = partial(run, query, local_keys, table, lengths, query_len)
 
             expected = torch_index_score_reference(query, full, table, lengths, query_len)
             expected = expected[first_head : first_head + local_heads]

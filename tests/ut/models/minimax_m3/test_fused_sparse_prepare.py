@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -71,6 +72,7 @@ def test_fused_forward_skips_materialized_prepare_and_insert():
     positions = torch.arange(4)
     layer = SimpleNamespace(
         _can_fuse_sparse_prepare=Mock(return_value=True),
+        replicate_index_query=False,
         qkv_proj=Mock(return_value=(qkv, None)),
         indexer_proj=None,
         _sparse_prepare=Mock(side_effect=AssertionError("separate prepare must not run")),
@@ -114,6 +116,7 @@ def test_separate_index_projection_uses_fusion_without_concatenation():
     positions = torch.arange(4)
     layer = SimpleNamespace(
         _can_fuse_sparse_prepare=Mock(return_value=True),
+        replicate_index_query=False,
         qkv_proj=Mock(return_value=(qkv, None)),
         indexer_proj=Mock(return_value=(index_qk, None)),
         q_size=1024,
@@ -141,6 +144,86 @@ def test_fused_op_dummy_does_not_touch_cache():
     with patch("vllm_ascend.models.minimax_m3.msa_m3.get_forward_context", return_value=context):
         minimax_m3_fused_sparse_forward(torch.empty(4, 1536), torch.arange(4), output, "missing")
     assert torch.count_nonzero(output) == 0
+
+
+def test_indexer_dcp_defers_main_projection_to_attention_op():
+    hidden = torch.randn(2, 128)
+    positions = torch.arange(2)
+    index_qk = torch.randn(2, 640)
+    layer = SimpleNamespace(
+        _can_fuse_sparse_prepare=lambda *_: True,
+        replicate_index_query=True,
+        indexer_proj=lambda _: (index_qk, None),
+        qkv_proj=Mock(side_effect=AssertionError("main QKV must be deferred")),
+        q_size=128,
+        layer_name="main",
+        o_proj=lambda result: (result, None),
+    )
+    with patch.object(torch.ops.vllm, "minimax_m3_indexer_dcp_forward") as op:
+        output = MiniMaxM3SparseAttention.forward(layer, positions, hidden)
+    op.assert_called_once_with(hidden, positions, index_qk, output, layer.layer_name)
+
+
+@pytest.mark.parametrize("prefills, decodes", [(0, 2), (1, 1), (0, 0)])
+def test_indexer_dcp_qkv_stream_join(prefills, decodes):
+    module = "vllm_ascend.models.minimax_m3.minimax_m3"
+    order = []
+    slots = torch.tensor([0, 1])
+    index_qk = torch.randn(2, 5 * 128)
+    hidden = torch.randn(2, 16)
+    positions = torch.arange(2)
+    query = Mock()
+    topk = (torch.tensor([0]), None, torch.tensor([1]))
+    index_cache = SimpleNamespace(prefix="index", kv_cache=[torch.empty(1, 16, 128)])
+    main = Mock()
+    side = Mock()
+    side.wait_stream.side_effect = lambda stream: order.append(("fork", stream))
+    main.wait_stream.side_effect = lambda stream: order.append(("join", stream))
+
+    def index_forward(iq, *, before_reduce):
+        assert torch.equal(iq, index_qk[:, :512])
+        order.append("scores")
+        before_reduce()
+        order.append("rs/topk")
+        return topk
+
+    layer = SimpleNamespace(
+        layer_name="main",
+        index_q_size=512,
+        idx_head_dim=128,
+        kv_cache=object(),
+        indexer=SimpleNamespace(index_cache=index_cache, impl=index_forward),
+        _prepare_index_qk=lambda pos, iq, ik: (iq, ik),
+        qkv_proj=Mock(return_value=(hidden, None)),
+        _prepare_main_qkv=Mock(return_value=(query, hidden, hidden)),
+        _write_main_kv=Mock(side_effect=lambda *args: order.append("main KV")),
+        _run_fused_sparse_attention=Mock(),
+        impl=Mock(),
+    )
+    meta = {
+        "main": SimpleNamespace(num_actual_tokens=2, slot_mapping=slots),
+        "index": SimpleNamespace(num_prefills=prefills, num_decodes=decodes, num_actual_tokens=2, slot_mapping=slots),
+    }
+    output = torch.empty_like(hidden)
+    with (
+        patch(f"{module}.get_tp_group", return_value=SimpleNamespace(world_size=8, rank_in_group=0)),
+        patch(
+            "vllm_ascend.models.minimax_m3.ops.indexer_dcp.scatter_index_shard",
+            side_effect=lambda *a: order.append("index K"),
+        ),
+        patch(f"{module}.attention_calculation_stream", return_value=side),
+        patch.object(torch.npu, "current_stream", return_value=main),
+        patch.object(torch.npu, "stream", return_value=nullcontext()),
+        patch.object(torch.Tensor, "record_stream"),
+    ):
+        MiniMaxM3SparseAttention._run_indexer_dcp_forward(layer, hidden, positions, index_qk, output, meta)
+    if prefills or not decodes:
+        layer._run_fused_sparse_attention.assert_called_once_with(hidden, positions, output, index_qk)
+        assert not order
+    else:
+        assert order == ["index K", "scores", ("fork", main), "main KV", "rs/topk", ("join", side)]
+        query.record_stream.assert_called_once_with(main)
+        layer.impl.forward.assert_called_once_with(layer, query, layer.kv_cache, topk, output)
 
 
 def test_fused_op_routes_to_layer_and_fake_has_no_side_effects():
@@ -230,6 +313,7 @@ def test_pcp_exchanges_all_cache_rows_before_index_ownership(index_shards, local
         ),
     )
     pcp = Mock(world_size=2)
+    layer._write_main_kv = MiniMaxM3SparseAttention._write_main_kv.__get__(layer)
     pcp.all_gather.side_effect = lambda rows, dim: torch.cat((rows, rows.flip(0)), dim=dim)
     key = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
     with (

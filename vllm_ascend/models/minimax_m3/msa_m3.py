@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
@@ -12,6 +13,7 @@ from typing import Any, ClassVar
 import torch
 from torch import nn
 from torch.nn.parameter import Parameter
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.distributed import divide, get_tensor_model_parallel_world_size, get_tp_group
@@ -301,6 +303,13 @@ class AscendMiniMaxM3IndexerBackend(AttentionBackend):
         return (0, 1, 2)
 
 
+def _indexer_dcp_enabled(config: VllmConfig) -> bool:
+    return validate_additional_config_bool(
+        (getattr(config, "additional_config", None) or {}).get("enable_minimax_m3_indexer_dcp", False),
+        "additional_config.enable_minimax_m3_indexer_dcp",
+    )
+
+
 class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
     def __init__(
         self,
@@ -314,10 +323,7 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         self.kv_cache = torch.tensor([])
         self.head_dim = head_dim
         config = get_current_vllm_config()
-        enabled = validate_additional_config_bool(
-            (getattr(config, "additional_config", None) or {}).get("enable_minimax_m3_indexer_dcp", False),
-            "additional_config.enable_minimax_m3_indexer_dcp",
-        )
+        enabled = _indexer_dcp_enabled(config)
         self.context_parallel_size = config.parallel_config.tensor_parallel_size if enabled else 1
         if enabled:
             if self.context_parallel_size not in (2, 4, 8):
@@ -598,6 +604,8 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
     def forward(
         self,
         index_query: torch.Tensor,
+        *,
+        before_reduce: Callable[[], None] | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | None,
@@ -612,11 +620,14 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
 
         num_tokens = index_md.num_actual_tokens
         num_decode_tokens = index_md.num_decode_tokens
-        iq = index_query[:num_tokens].view(-1, self.num_index_heads, self.index_head_dim)
         kv = self.index_cache.kv_cache
         shard_index_cache = self.index_cache.context_parallel_size > 1
-        if shard_index_cache and isinstance(kv, (tuple, list)):
-            kv = kv[0]
+        if shard_index_cache:
+            iq = index_query[:num_tokens].flatten(1).unflatten(-1, (-1, self.index_head_dim))
+            if isinstance(kv, (tuple, list)):
+                kv = kv[0]
+        else:
+            iq = index_query[:num_tokens].view(-1, self.num_index_heads, self.index_head_dim)
 
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | None = None
@@ -632,9 +643,8 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                 )
 
                 group = get_tp_group()
-                full_query = group.all_gather(decode_iq.contiguous(), dim=1)
                 scores = index_shard_scores(
-                    full_query,
+                    decode_iq,
                     kv,
                     d.block_table,
                     d.seq_lens,
@@ -643,6 +653,8 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                     group.rank_in_group,
                     causal=index_md.causal_mask is not None,
                 )
+                if before_reduce is not None:
+                    before_reduce()
                 local_scores = reduce_scatter_index_scores(scores, group)
                 decode_topk, decode_select_num_idx = index_decode_topk_fused(
                     local_scores,
@@ -713,14 +725,18 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         if index_md.num_prefills > 0:
             p = index_md.prefill
             assert p is not None
+            prefill_iq = iq[num_decode_tokens:]
             if shard_index_cache:
                 from vllm_ascend.models.minimax_m3.ops.indexer_dcp import gather_index_shards
 
                 assert p.gather_pages is not None
-                kv = gather_index_shards(kv, get_tp_group(), p.gather_pages)
+                group = get_tp_group()
+                first_head = group.rank_in_group * iq.shape[1] // group.world_size
+                prefill_iq = prefill_iq.narrow(1, first_head, self.num_index_heads).contiguous()
+                kv = gather_index_shards(kv, group, p.gather_pages)
             if _USE_ASCENDC_INDEX_SCORE_PREFILL:
                 prefill_topk = minimax_m3_index_prefill_ascendc(
-                    iq[num_decode_tokens:],
+                    prefill_iq,
                     kv,
                     p.block_table,
                     p.cu_seqlens_q,
@@ -736,7 +752,7 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                 )
             else:
                 score = minimax_m3_index_score(
-                    iq[num_decode_tokens:],
+                    prefill_iq,
                     kv,
                     p.block_table,
                     p.cu_seqlens_q,
@@ -1493,8 +1509,8 @@ class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
 class AscendMiniMaxM3IndexerLinear(AscendColumnParallelLinear):
     """Merged [index_q | index_k] projection for M3 sparse layers.
 
-    index_q follows KV-head tensor parallel sharding. index_k is always
-    replicated, so every TP rank loads the first index_k shard.
+    Index Q follows KV-head TP sharding unless each rank scores its own
+    Index K cache shard. Index K projection weights are always replicated.
     """
 
     def __init__(
@@ -1505,13 +1521,18 @@ class AscendMiniMaxM3IndexerLinear(AscendColumnParallelLinear):
         bias: bool = False,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        replicate_index_query: bool = False,
     ) -> None:
         self.hidden_size = hidden_size
         self.total_num_index_heads = total_num_index_heads
         self.index_head_size = index_head_size
 
         tp_size = get_tensor_model_parallel_world_size()
-        if tp_size >= self.total_num_index_heads:
+        if replicate_index_query:
+            self.num_index_heads = self.total_num_index_heads
+            self.num_index_head_replicas = tp_size
+        elif tp_size >= self.total_num_index_heads:
             self.num_index_heads = 1
             self.num_index_head_replicas = divide(tp_size, self.total_num_index_heads)
         else:
@@ -1740,6 +1761,28 @@ def minimax_m3_fused_sparse_forward_fake(
     index_qk: torch.Tensor | None = None,
 ) -> None:
     return
+
+
+@eager_break_during_capture
+def minimax_m3_indexer_dcp_forward(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    index_qk: torch.Tensor,
+    attn_output: torch.Tensor,
+    layer_name: str,
+) -> None:
+    context = get_forward_context()
+    layer = context.no_compile_layers[layer_name]
+    layer._run_indexer_dcp_forward(hidden_states, positions, index_qk, attn_output, context.attn_metadata)
+
+
+direct_register_custom_op(
+    op_name="minimax_m3_indexer_dcp_forward",
+    op_func=minimax_m3_indexer_dcp_forward,
+    mutates_args=["attn_output"],
+    fake_impl=lambda hidden_states, positions, index_qk, attn_output, layer_name: None,
+    dispatch_key="PrivateUse1",
+)
 
 
 direct_register_custom_op(

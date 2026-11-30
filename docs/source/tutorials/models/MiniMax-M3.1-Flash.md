@@ -339,6 +339,11 @@ the full Indexer history. To split the Indexer keys among TP ranks, add
 This option supports TP2, TP4 and TP8. Prefill uses CANN `MsaIndexScore` and requires
 BF16 Indexer storage, a head dimension of 128 and a block size of 128 tokens. Main K/V stays head-parallel.
 At TP8 each rank stores 16 of the 128 index keys per page.
+Each rank holds all four Index Q projection heads and computes the queries locally.
+Decode reduces the per-block maxima across TP before selecting blocks.
+On the BF16 decode path with PCP1, the main QKV projection and cache preparation run
+on a separate NPU stream alongside the score reduction and TopK. With PCP enabled,
+the main and Indexer cache rows use the combined PCP exchange.
 
 ### 5.2 Multi-Node Deployment
 

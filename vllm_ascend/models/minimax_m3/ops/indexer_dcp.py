@@ -236,6 +236,13 @@ def index_shard_scores(
 
 def reduce_scatter_index_scores(scores: torch.Tensor, tp_group) -> torch.Tensor:
     """Reduce block maxima directly to the TP rank that consumes each head."""
+    if 0 < scores.shape[0] < tp_group.world_size:
+        # TP8 has four distinct query heads. Each pair of ranks consumes the
+        # same head, but both ranks contribute different K shards to its MAX.
+        replicas, remainder = divmod(tp_group.world_size, scores.shape[0])
+        if remainder:
+            raise ValueError("TP size must be divisible by the number of replicated index heads")
+        scores = scores.repeat_interleave(replicas, dim=0)
     if scores.shape[0] % tp_group.world_size:
         raise ValueError("Index heads must divide evenly across the TP group")
     local_heads = scores.shape[0] // tp_group.world_size

@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
@@ -327,7 +328,17 @@ def test_pcp_sharded_indexer_reads_local_segments_and_keeps_write_slots(tp, monk
     config.kv_transfer_config = SimpleNamespace(is_kv_transfer_instance=False)
     monkeypatch.setattr(msa_m3_module, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(msa_m3_module, "_CANN_INDEX_SCORE_AVAILABLE", True)
-    cache = AscendMiniMaxM3IndexerCache(128, "index_cache")
+    local_heads = max(1, 4 // tp)
+    indexer = AscendMiniMaxM3IndexerImpl(
+        num_kv_heads=local_heads,
+        scale=1.0,
+        topk_blocks=16,
+        sparse_block_size=128,
+        num_index_heads=local_heads,
+        index_head_dim=128,
+        prefix="attn",
+    )
+    cache = indexer.index_cache
     spec = cache.get_kv_cache_spec(config)
     assert isinstance(spec, AscendMiniMaxM3IndexerDCPSpec)
     assert spec.max_tp_shards == tp
@@ -359,6 +370,29 @@ def test_pcp_sharded_indexer_reads_local_segments_and_keeps_write_slots(tp, monk
         assert torch.equal(p.gather_pages[p.block_table[row, :count].long()], original[row + 1, :count])
         assert not p.block_table[row, count:].any()
     assert torch.equal(table, original)
+
+    # The projection supplies all four heads. Decode uses each once, while
+    # the prefill operator consumes only the head(s) mapped to this TP rank.
+    from vllm_ascend.models.minimax_m3.ops import indexer_dcp
+
+    group = SimpleNamespace(world_size=tp, rank_in_group=tp - 1)
+    query = torch.arange(common.num_actual_tokens * 4 * 128).view(-1, 4, 128)
+    context = SimpleNamespace(attn_metadata={cache.prefix: index})
+    prefill = MagicMock()
+    calls = MagicMock()
+    calls.topk.return_value = (torch.zeros(1), torch.ones(1))
+    monkeypatch.setattr(msa_m3_module, "get_tp_group", lambda: group)
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: context)
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_index_prefill_ascendc", prefill)
+    monkeypatch.setattr(msa_m3_module, "index_decode_topk_fused", calls.topk)
+    monkeypatch.setattr(indexer_dcp, "index_shard_scores", calls.score)
+    monkeypatch.setattr(indexer_dcp, "reduce_scatter_index_scores", calls.reduce_scores)
+    monkeypatch.setattr(indexer_dcp, "gather_index_shards", lambda cache, group, pages: cache)
+    indexer(query.flatten(1), before_reduce=calls.issue)
+    assert [call[0] for call in calls.method_calls] == ["score", "issue", "reduce_scores", "topk"]
+    assert torch.equal(calls.score.call_args.args[0], query[:1])
+    assert torch.equal(prefill.call_args.args[0], query[1:, -local_heads:])
 
 
 @pytest.mark.parametrize(
@@ -1104,7 +1138,7 @@ def test_register_m3_sparse_packed_modules_adds_split_indexer_mapping() -> None:
 
 
 def test_sparse_prepare_bypasses_fused_qkv_norm_rope_on_a5() -> None:
-    source = inspect.getsource(MiniMaxM3SparseAttention._sparse_prepare)
+    source = inspect.getsource(MiniMaxM3SparseAttention._prepare_main_qkv)
 
     assert "qkv_rmsnorm_rope" in source
     assert "get_ascend_device_type() == AscendDeviceType.A5" in source
@@ -1511,6 +1545,7 @@ def test_scatter_index_cache_keeps_legacy_op_off_a5(_mock_device_type: MagicMock
     assert torch.equal(actual_updates, updates)
 
 
+@pytest.mark.parametrize("shard_index_cache", [False, True])
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.logger.warning")
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.AscendMiniMaxM3Indexer")
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.AscendMiniMaxM3IndexerLinear")
@@ -1523,7 +1558,7 @@ def test_scatter_index_cache_keeps_legacy_op_off_a5(_mock_device_type: MagicMock
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.QKVParallelLinear")
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.AscendMiniMaxM3QKVParallelLinearWithIndexer")
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.get_tensor_model_parallel_world_size", return_value=1)
-def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
+def test_sparse_attention_splits_indexer_for_different_quantization_or_sharded_cache(
     _mock_tp_size: MagicMock,
     mock_fused_qkv_linear: MagicMock,
     mock_qkv_linear: MagicMock,
@@ -1536,7 +1571,9 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
     mock_indexer_linear: MagicMock,
     mock_indexer: MagicMock,
     _mock_logger_warning: MagicMock,
+    shard_index_cache: bool,
 ) -> None:
+    _mock_tp_size.return_value = 4
     mock_qkv_linear.return_value = SimpleNamespace(name="split_qkv")
     mock_fused_qkv_linear.return_value = SimpleNamespace(name="fused_qkv")
     mock_row_linear.return_value = SimpleNamespace(name="o_proj")
@@ -1549,7 +1586,8 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
         model_config=SimpleNamespace(),
         compilation_config=SimpleNamespace(static_forward_context={}),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, tensor_parallel_size=4),
+        additional_config={"enable_minimax_m3_indexer_dcp": shard_index_cache},
     )
     mock_kv_dtype.return_value = torch.bfloat16
     mock_sparse_impl.return_value = SimpleNamespace(name="impl")
@@ -1562,8 +1600,8 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
             "model.layers.0.self_attn.q_proj.weight": "w8a8",
             "model.layers.0.self_attn.k_proj.weight": "w8a8",
             "model.layers.0.self_attn.v_proj.weight": "w8a8",
-            "model.layers.0.self_attn.index_q_proj.weight": "int8",
-            "model.layers.0.self_attn.index_k_proj.weight": "int8",
+            "model.layers.0.self_attn.index_q_proj.weight": "w8a8" if shard_index_cache else "int8",
+            "model.layers.0.self_attn.index_k_proj.weight": "w8a8" if shard_index_cache else "int8",
         },
         packed_modules_mapping={},
     )
@@ -1586,6 +1624,9 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
     )
 
     assert layer._use_fused_qkv_indexer is False
+    assert mock_indexer_linear.call_args.kwargs.get("replicate_index_query", False) is shard_index_cache
+    assert layer.index_q_size == (32 if shard_index_cache else 16)
+    assert mock_indexer.call_args.kwargs["num_index_heads"] == 1
     assert layer.qkv_proj.name == "split_qkv"
     assert layer.indexer_proj is split_indexer_proj
     assert layer.indexer is runtime_indexer
@@ -1614,6 +1655,27 @@ def test_indexer_linear_weight_loader_uses_first_index_k_shard_for_all_ranks() -
     layer.weight_loader(param, loaded_weight, "index_k")
 
     assert torch.equal(param.data[2:3], loaded_weight[:1])
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("use_loader_v2", [False, True])
+def test_indexer_linear_replicates_full_query_for_sharded_cache(tp_size, use_loader_v2, monkeypatch):
+    rank = tp_size - 1
+    monkeypatch.setattr(msa_m3_module, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    monkeypatch.setattr(msa_m3_module, "get_parallel_op", lambda *args: (None, rank, tp_size))
+    monkeypatch.setattr(msa_m3_module.AscendColumnParallelLinear, "__init__", lambda *args, **kwargs: None)
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: rank)
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: tp_size)
+    layer = AscendMiniMaxM3IndexerLinear(3, 4, 2, replicate_index_query=True)
+    layer.tp_rank, layer.tp_size = rank, tp_size
+    assert layer.output_sizes == [8 * tp_size, 2 * tp_size]
+
+    loader = layer.weight_loader_v2 if use_loader_v2 else layer.weight_loader
+    param = ModelWeightParameter(data=torch.empty(10, 3), input_dim=1, output_dim=0, weight_loader=loader)
+    expected = torch.arange(30, dtype=torch.float32).view(10, 3)
+    loader(param, expected[:8], "index_q")
+    loader(param, expected[8:], "index_k")
+    assert torch.equal(param.data, expected)
 
 
 def test_ascendc_index_cache_converts_runtime_shape_to_bbnd() -> None:
