@@ -136,8 +136,8 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
     return profile_tokens
 
 
-def model_uses_minimax_m3_sparse_dcp(model_config: Any) -> bool:
-    """MiniMax targets whose entire decoder uses block-sparse attention."""
+def model_uses_msa(model_config: Any) -> bool:
+    """Whether every decoder layer uses MiniMax M3 sparse attention (MSA)."""
     if getattr(model_config, "architecture", None) not in (
         "MiniMaxM3SparseForConditionalGeneration",
         "MiniMaxM3SparseForCausalLM",
@@ -153,8 +153,10 @@ def model_uses_minimax_m3_sparse_dcp(model_config: Any) -> bool:
 
 
 def model_supports_dcp(model_config: Any) -> bool:
-    """Whether the model enables MLA or uses Ascend SFA attention."""
-    return getattr(model_config, "use_mla", False) or model_uses_sfa_sparse(model_config)
+    """Whether the model's attention supports decode context parallelism."""
+    return (
+        getattr(model_config, "use_mla", False) or model_uses_sfa_sparse(model_config) or model_uses_msa(model_config)
+    )
 
 
 def extract_dsv4_layer_index(config: Any, layer_name: str) -> int:

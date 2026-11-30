@@ -63,7 +63,6 @@ from vllm_ascend.utils import (
     is_moe_model,
     model_supports_dcp,
     model_uses_kpool_indexer,
-    model_uses_minimax_m3_sparse_dcp,
     model_uses_sfa_sparse,
     pad_num_tokens,
     refresh_block_size,
@@ -2383,10 +2382,9 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     """Validate DCP support for the target model."""
-    parallel = vllm_config.parallel_config
-    if parallel.decode_context_parallel_size <= 1 or model_supports_dcp(vllm_config.model_config):
-        return
-    if not model_uses_minimax_m3_sparse_dcp(vllm_config.model_config):
+    if vllm_config.parallel_config.decode_context_parallel_size > 1 and not model_supports_dcp(
+        vllm_config.model_config
+    ):
         raise ValueError("Decode Context Parallelism (DCP) is not supported for GQA/MQA models.")
 
 

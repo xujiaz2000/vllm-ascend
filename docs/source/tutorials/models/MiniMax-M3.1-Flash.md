@@ -329,8 +329,8 @@ The examples enable graph execution for the target model on both platforms. A3 a
 
 #### Context parallelism on a 16-device A3 node
 
-For the all-sparse Flash target, replace the parallel sizes in the A3 MRV2 example with
-`--tensor-parallel-size 8 --data-parallel-size 1 --prefill-context-parallel-size 2`.
+To run the all-sparse Flash target without speculative decoding, omit `--speculative-config`
+from the A3 MRV2 example and use `--tensor-parallel-size 8 --data-parallel-size 1 --prefill-context-parallel-size 2`.
 Both configurations below use 16 devices. The Indexer keeps all token positions on each PCP rank.
 
 | Additional options | Main KV cache and decode |

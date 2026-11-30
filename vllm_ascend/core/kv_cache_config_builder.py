@@ -80,7 +80,7 @@ from vllm_ascend.models.step5.cache_config import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import model_uses_minimax_m3_sparse_dcp
+from vllm_ascend.utils import model_uses_msa
 
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
@@ -107,9 +107,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             # groups, so the Ascend layouts must see the same promoted specs.
             unify_hybrid_kv_cache_specs(kv_cache_spec)
 
-        if model_uses_minimax_m3_sparse_dcp(vllm_config.model_config) and (
-            vllm_config.parallel_config.decode_context_parallel_size > 1
-        ):
+        if model_uses_msa(vllm_config.model_config) and vllm_config.parallel_config.decode_context_parallel_size > 1:
             minimax_groups = _get_minimax_dcp_draft_groups(kv_cache_spec)
             if minimax_groups is not None:
                 return minimax_groups
