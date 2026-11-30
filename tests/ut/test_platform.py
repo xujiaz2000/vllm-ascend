@@ -39,6 +39,7 @@ from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     AscendDeviceType,
     dsv4_skips_indexer_topk,
+    model_supports_dcp,
 )
 
 
@@ -226,6 +227,42 @@ def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
         ),
     )
     with pytest.raises(ValueError, match="DCP.*not supported for GQA/MQA"):
+        _validate_target_dcp_config(config)
+
+
+@pytest.mark.parametrize(
+    "architecture,layers,pcp,dcp,supports_dcp",
+    [
+        ("MiniMaxM3SparseForConditionalGeneration", [1, 1], 1, 2, True),
+        ("MiniMaxM3SparseForCausalLM", ["minimax_m3_sparse"] * 2, 1, 2, True),
+        ("MiniMaxM3SparseForCausalLM", ["minimax_m3_sparse", "full_attention"], 1, 2, False),
+        ("DSparkMiniMaxDraftModel", [1, 1], 1, 2, False),
+        ("MiniMaxM3MTP", [1, 1], 1, 2, False),
+        ("MiniMaxM3SparseForConditionalGeneration", [1], 1, 2, False),
+        ("MiniMaxM3SparseForConditionalGeneration", [1, 0], 1, 2, False),
+        ("MiniMaxM3SparseForConditionalGeneration", [1, 0], 1, 1, False),
+        ("MiniMaxM3SparseForConditionalGeneration", [1, 1], 2, 1, True),
+        ("MiniMaxM3SparseForConditionalGeneration", [1, 1], 2, 2, True),
+        ("MiniMaxM3SparseForConditionalGeneration", [1, 0], 2, 2, False),
+    ],
+)
+def test_minimax_m3_dcp_config(architecture, layers, pcp, dcp, supports_dcp):
+    text = SimpleNamespace(num_hidden_layers=2)
+    if isinstance(layers[0], str):
+        text.layer_types = layers
+        text.index_block_size = 128
+    else:
+        text.sparse_attention_config = {"sparse_attention_freq": layers, "sparse_block_size": 128}
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(architecture=architecture, hf_text_config=text),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp, prefill_context_parallel_size=pcp),
+        cache_config=SimpleNamespace(block_size=None, cache_dtype="fp8", kv_cache_dtype_skip_layers=["0", "1"]),
+    )
+    assert model_supports_dcp(config.model_config) is supports_dcp
+    if dcp > 1 and not supports_dcp:
+        with pytest.raises(ValueError, match="not supported"):
+            _validate_target_dcp_config(config)
+    else:
         _validate_target_dcp_config(config)
 
 

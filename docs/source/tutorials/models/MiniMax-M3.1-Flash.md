@@ -329,16 +329,26 @@ The examples enable graph execution for the target model on both platforms. A3 a
 
 #### PCP and Indexer context sharding
 
-For the Flash target on a single A3 node, use MRV2 with `--prefill-context-parallel-size 2`,
-`--data-parallel-size 1` and `--decode-context-parallel-size 1`. TP4 uses eight devices
-and TP8 uses sixteen. Omit `--speculative-config` to run the target alone.
+For the all-sparse Flash target on a 16-device A3 node, use MRV2 with
+`--tensor-parallel-size 8 --data-parallel-size 1 --prefill-context-parallel-size 2`.
+Omit `--speculative-config` to run the target alone. With PCP2, both of the
+following main KV configurations use the same 16 devices.
+
+| Main KV options | Decode behavior |
+| --- | --- |
+| `--decode-context-parallel-size 1` | Each PCP peer keeps the full history for its TP heads. |
+| `--decode-context-parallel-size 2 --block-size 128 --cp-kv-cache-interleave-size 128` | PCP peers holding the same TP heads split the KV history by block and merge their attention results. |
 
 PCP exchanges the prepared cache rows across prefill ranks. By default each TP rank keeps
 the full Indexer history. To split the Indexer keys among TP ranks, add
 `"enable_minimax_m3_indexer_dcp": true` to the existing `--additional-config` object.
-This option supports TP2, TP4 and TP8. Prefill uses CANN `MsaIndexScore` and requires
-BF16 Indexer storage, a head dimension of 128 and a block size of 128 tokens. Main K/V stays head-parallel.
-At TP8 each rank stores 16 of the 128 index keys per page.
+The Indexer option works independently of main KV DCP. It supports TP2, TP4 and TP8,
+using BF16 Indexer storage, 128-dimensional keys and 128-token blocks with CANN
+`MsaIndexScore` for prefill. At TP8 each rank stores 16 of the 128 Indexer keys
+per logical page in either configuration. The Flash target has four KV heads. At TP8
+each head has two TP replicas, so main KV DCP can be 1 or 2. At TP2 and TP4 use
+main KV DCP1. See the [context parallelism guide](../../user_guide/feature_guide/context_parallel.md)
+for how PCP and TP ranks form the main DCP group.
 
 ### 5.2 Multi-Node Deployment
 

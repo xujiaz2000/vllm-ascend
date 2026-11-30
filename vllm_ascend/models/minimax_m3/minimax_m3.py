@@ -317,7 +317,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 
         vllm_config = get_current_vllm_config()
         self.layer_name = f"{prefix}.attn"
-        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_layer_kv_cache_dtypes(
             cache_config,
             prefix,
@@ -431,11 +430,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     def _sparse_prepare(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
+        qkv: torch.Tensor,
+        index_qk: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        qkv, _ = self.qkv_proj(hidden_states)
         main_qkv_size = self.q_size + 2 * self.kv_size
-        if self.indexer_proj is None:
+        if index_qk is None:
             main_qkv = qkv.narrow(-1, 0, main_qkv_size)
             index_q = qkv.narrow(-1, main_qkv_size, self.index_q_size)
             index_k = qkv.narrow(
@@ -445,7 +444,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             )
         else:
             main_qkv = qkv
-            index_qk, _ = self.indexer_proj(hidden_states)
             index_q, index_k = index_qk.split(
                 [self.index_q_size, self.idx_head_dim],
                 dim=-1,
@@ -510,8 +508,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # retain the fallback beyond the validated range.
         return (
             HAS_TRITON
-            # The fused writer inserts rank-local rows before PCP can exchange them.
-            and not self.use_pcp
             and hidden_states.shape[0] <= _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS
             and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
@@ -534,12 +530,15 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         attn_output: torch.Tensor,
         index_qk: torch.Tensor | None = None,
     ) -> None:
-        # Lazy-load Triton only for the supported NPU path. Cache access stays
-        # inside the opaque attention op, like _run_sparse_attention.
-        from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
-
         metadata = get_forward_context().attn_metadata
         main_meta = metadata[self.layer_name]
+        if main_meta.pcp_kv_gather:
+            # PCP exchanges prepared rows before the two caches apply their own slots.
+            self._run_sparse_attention(*self._sparse_prepare(positions, qkv, index_qk), attn_output)
+            return
+
+        from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
+
         index_meta = metadata[self.indexer.index_cache.prefix]
         key_cache, value_cache = self.kv_cache
         index_cache = self.indexer.index_cache.kv_cache
@@ -576,14 +575,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        qkv, _ = self.qkv_proj(hidden_states)
+        index_qk = self.indexer_proj(hidden_states)[0] if self.indexer_proj is not None else None
         if self._can_fuse_sparse_prepare(positions, hidden_states):
-            qkv, _ = self.qkv_proj(hidden_states)
-            index_qk = self.indexer_proj(hidden_states)[0] if self.indexer_proj is not None else None
             attn_out = hidden_states.new_empty((hidden_states.shape[0], self.q_size))
             torch.ops.vllm.minimax_m3_fused_sparse_forward(qkv, positions, attn_out, self.layer_name, index_qk)
             projected, _ = self.o_proj(attn_out)
             return projected
-        q, k, v, index_q, index_k = self._sparse_prepare(positions, hidden_states)
+        q, k, v, index_q, index_k = self._sparse_prepare(positions, qkv, index_qk)
         attn_out = torch.empty_like(q)
         torch.ops.vllm.minimax_m3_sparse_forward(
             q,

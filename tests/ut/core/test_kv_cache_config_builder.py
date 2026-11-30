@@ -19,7 +19,8 @@ pytest.importorskip(
 )
 
 import torch
-from vllm.config import KVTransferConfig
+from vllm.config import CacheConfig, KVTransferConfig
+from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts, resolve_kv_cache_layout
 from vllm.v1.core import kv_cache_config_builder as upstream_builder_module
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
@@ -29,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -36,6 +38,8 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm_ascend.core import kv_cache_config_builder as builder_module
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
+    AscendMiniMaxM3IndexerDCPSpec,
+    AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
     register_ascend_kv_cache_specs,
 )
@@ -68,6 +72,65 @@ def make_runtime():
 def generic_specs():
     spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
     return {"layer.a": spec, "layer.b": spec}
+
+
+@pytest.mark.parametrize("target_layers,draft_layers,index_shards", [(60, 5, 1), (8, 2, 1), (60, 5, 8)])
+def test_minimax_dcp_groups_preserve_cache_capacity(monkeypatch, target_layers, draft_layers, index_shards):
+    from vllm_ascend.worker import worker as worker_module
+    from vllm_ascend.worker.v2 import attn_utils
+
+    builder = AscendKVCacheConfigBuilder()
+    config = make_runtime()
+    config.model_config.architecture = "MiniMaxM3SparseForConditionalGeneration"
+    config.model_config.use_mla = False
+    config.model_config.hf_text_config = SimpleNamespace(
+        model_type="minimax_m3_text", num_hidden_layers=60, layer_types=["minimax_m3_sparse"] * 60
+    )
+    config.model_config.original_max_model_len = config.model_config.max_model_len = 133000
+    config.parallel_config = SimpleNamespace(
+        decode_context_parallel_size=2, prefill_context_parallel_size=1, tensor_parallel_size=8
+    )
+    config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    config.scheduler_config.max_num_batched_tokens = 2048
+    config.max_in_flight_tokens = 4096
+    config.cache_config = CacheConfig(block_size=128, cache_dtype="bfloat16", enable_extensible_kv_cache=False)
+    config.kv_transfer_config = config.quant_config = None
+    config.additional_config = {}
+    base = dict(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    main = FullAttentionSpec(**base)
+    index_cls = AscendSFAIndexerCacheSpec if index_shards == 1 else AscendMiniMaxM3IndexerDCPSpec
+    index = index_cls(
+        **(base | {"head_size": 128 // index_shards}), sfa_dcp_replicated_indexer_size=2, max_tp_shards=index_shards
+    )
+    draft = SlidingWindowSpec(**base, sliding_window=4096, is_draft=True, dcp_sharded=False)
+    specs = {f"target.{i}": main for i in range(target_layers)}
+    specs.update({f"index.{i}": index for i in range(target_layers)})
+    specs.update({f"draft.{i}": draft for i in range(draft_layers)})
+    supported = [layout.name for layout in get_supported_kv_cache_layouts([])]
+    layout = resolve_kv_cache_layout(config, [supported], specs.values())
+    if index_shards > 1:
+        assert layout.is_block_outermost
+    groups = builder.get_kv_cache_groups(config, dict(specs))
+    assert [len(g.layer_names) for g in groups] == [2 * target_layers, draft_layers]
+    assert [g.kv_cache_spec.dcp_sharded for g in groups] == [True, False]
+
+    monkeypatch.setattr(upstream_builder_module, "get_kv_cache_config_builder", lambda _: builder)
+    if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
+        monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", builder.get_kv_cache_groups)
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker.vllm_config, worker.model_config = config, config.model_config
+    worker.get_kv_cache_spec = lambda: dict(specs)
+    budget = int(20.83 * (1 << 30))
+    advertised = worker._scale_kv_cache_memory_for_multi_group(budget)
+    (planned,) = kv_cache_planning.get_kv_cache_configs(config, [specs], [advertised], groups)
+    assert planned.num_blocks >= sum(g.kv_cache_spec.max_memory_usage_pages(config) for g in groups)
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *a, **k: {})
+    raw = attn_utils._allocate_kv_cache(planned, {}, torch.device("meta"))
+    allocated_bytes = sum(t.numel() * t.element_size() for parts in raw.values() for t in parts)
+    assert allocated_bytes == planned.num_blocks * sum(s.page_size_bytes for s in specs.values()) <= budget
 
 
 def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
@@ -121,11 +184,18 @@ def test_kimi_grouping_requires_matching_dcp_layout(draft_sharded):
         assert groups is None
 
 
-def test_generic_uniform_spec_falls_back_to_default_grouping():
+@pytest.mark.parametrize("architecture,dcp", [("MiniMaxM3SparseForCausalLM", 1), ("DeepseekV32ForCausalLM", 2)])
+def test_generic_uniform_spec_falls_back_to_default_grouping(monkeypatch, architecture, dcp):
     runtime = make_runtime()
+    runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=dcp)
+    runtime.model_config.architecture = architecture
+    runtime.model_config.hf_text_config = SimpleNamespace(num_hidden_layers=1, layer_types=["minimax_m3_sparse"])
+    minimax_grouping = Mock()
+    monkeypatch.setattr(builder_module, "_get_minimax_dcp_draft_groups", minimax_grouping)
     specs = generic_specs()
     result = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, specs)
     expected = DefaultKVCacheConfigBuilder().get_kv_cache_groups(runtime, specs)
+    minimax_grouping.assert_not_called()
     assert result == expected
     assert len(result) == 1
     assert set(result[0].layer_names) == {"layer.a", "layer.b"}

@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Context sharding of the replicated M3 index-key cache.
 
-Each 128-token logical page stores offsets rank, rank + size, ... . Main
-attention remains head-parallel. MAX over the local block maxima reconstructs
-exact global block scores; summing local maxima would be incorrect.
+Each TP rank stores offsets rank, rank + size, ... in every logical 128-token
+page. MAX over the rank-local maxima reconstructs the global block scores.
 """
 
 from __future__ import annotations

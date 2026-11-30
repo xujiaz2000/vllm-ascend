@@ -18,6 +18,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+from vllm_ascend.attention.context_parallel.common_cp import DCPImplMixin
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3IndexerDCPSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -269,9 +270,18 @@ def _make_sparse_builder(
     kv_cache_dtype: torch.dtype = torch.bfloat16,
     *,
     impl: AscendMiniMaxM3SparseImpl | None = None,
+    dcp_size: int = 1,
+    pcp_size: int = 1,
+    interleave: int = 1,
+    kernel_block_size: int = 128,
 ) -> AscendMiniMaxM3SparseMetadataBuilder:
     vllm_config = _make_vllm_config()
+    vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+    vllm_config.parallel_config.cp_kv_cache_interleave_size = interleave
+    vllm_config.scheduler_config.max_num_seqs = 2
     layer = vllm_config.compilation_config.static_forward_context["layer0.attn"]
+    layer.sparse_block_size = 128
     if impl is not None:
         layer.num_heads = impl.num_heads
         layer.num_kv_heads = impl.num_kv_heads
@@ -280,7 +290,7 @@ def _make_sparse_builder(
         num_speculative_tokens=7, max_num_new_slots_for_drafting=0, parallel_drafting=False
     )
     spec = FullAttentionSpec(
-        block_size=128,
+        block_size=kernel_block_size,
         num_kv_heads=layer.num_kv_heads,
         head_size=128,
         head_size_v=128,
@@ -361,20 +371,15 @@ def test_pcp_sharded_indexer_reads_local_segments_and_keeps_write_slots(tp, monk
     assert torch.equal(table, original)
 
 
-@pytest.mark.parametrize(
-    ("main_dcp", "transfer", "message"),
-    [(2, False, "decode_context_parallel_size=1"), (1, True, "local KV storage")],
-)
-def test_indexer_sharding_rejects_incompatible_cache_addressing(main_dcp, transfer, message, monkeypatch):
+def test_indexer_sharding_rejects_kv_transfer(monkeypatch):
     config = _make_vllm_config()
     config.cache_config = SimpleNamespace(block_size=128)
     config.parallel_config.tensor_parallel_size = 8
-    config.parallel_config.decode_context_parallel_size = main_dcp
     config.additional_config = {"enable_minimax_m3_indexer_dcp": True}
-    config.kv_transfer_config = SimpleNamespace(is_kv_transfer_instance=transfer)
+    config.kv_transfer_config = SimpleNamespace(is_kv_transfer_instance=True)
     monkeypatch.setattr(msa_m3_module, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(msa_m3_module, "_CANN_INDEX_SCORE_AVAILABLE", True)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="local KV storage"):
         AscendMiniMaxM3IndexerCache(128, "index_cache")
 
 
@@ -385,6 +390,64 @@ def test_minimax_m3_sparse_custom_op_registered() -> None:
 def test_sparse_backend_get_name() -> None:
     assert AscendMiniMaxM3SparseBackend.get_name() == "ASCEND_MINIMAX_M3_SPARSE"
     assert AscendMiniMaxM3SparseBackend.is_sparse() is True
+
+
+@pytest.mark.parametrize("index_shards", [1, 8])
+def test_pcp_dcp_indexer_maps_gathered_writes_and_local_reads(monkeypatch, index_shards):
+    device = torch.device("cpu")
+    config = _make_vllm_config()
+    config.parallel_config.decode_context_parallel_size = 2
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.tensor_parallel_size = 8
+    config.model_config.max_model_len = 512
+    config.scheduler_config.max_num_seqs = 2
+    config.cache_config = SimpleNamespace(block_size=128)
+    config.additional_config = {"enable_minimax_m3_indexer_dcp": index_shards > 1}
+    config.kv_transfer_config = None
+    monkeypatch.setattr(msa_m3_module, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(msa_m3_module, "_CANN_INDEX_SCORE_AVAILABLE", True)
+    cache = AscendMiniMaxM3IndexerCache(128, "layer0.attn.index_cache")
+    spec = cache.get_kv_cache_spec(config)
+    assert spec.sfa_dcp_replicated_indexer_size == 2
+    assert spec.page_size_bytes == 2 * 128 * 128 * torch.bfloat16.itemsize // index_shards
+    shape = cache.get_attn_backend().get_kv_cache_shape(
+        spec.sfa_dcp_replicated_indexer_size, spec.block_size, spec.num_kv_heads, spec.head_size
+    )
+    assert shape == (2, 128 // index_shards, 128)
+    assert type(spec).merge([spec, spec]) == spec
+    builder = AscendMiniMaxM3IndexerMetadataBuilder(spec, ["layer0.attn.index_cache"], config, device)
+    local = _create_common_attn_metadata(BatchSpec(seq_lens=[255, 258], query_lens=[1, 2]), 128, device)
+    local.block_table_tensor = torch.tensor([[2, 5], [2, 5]], dtype=torch.int32)
+    local.num_input_tokens = 3
+    local.pcp_cache_group_idx = 0
+    global_query_start = torch.tensor([0, 4], dtype=torch.int32)
+    local.pcp_context = SimpleNamespace(
+        global_batch=SimpleNamespace(
+            num_reqs=1,
+            num_tokens=4,
+            query_start_loc=global_query_start,
+            query_start_loc_np=global_query_start.numpy(),
+            positions=torch.arange(254, 258),
+            seq_lens=torch.tensor([258]),
+            is_prefilling_np=torch.tensor([True]).numpy(),
+        ),
+        global_block_tables=(local.block_table_tensor[:1],),
+        padded_gather_idx=torch.tensor([0, 3, 0, 1, 2, 0]),
+        gathered_kv_write_mask=torch.tensor([True, True, False, True, True, False]),
+    )
+    metadata = builder.build(0, local)
+    # Logical pages 1, 2 address physical index pages 5, 10 on both DCP ranks.
+    assert metadata.slot_mapping.tolist() == [766, 1281, -1, 767, 1280, -1]
+    assert metadata.decode.block_table.tolist() == [[4, 5, 10, 11]]
+    p = metadata.prefill
+    if index_shards == 1:
+        assert p.block_table.tolist() == [[4, 5, 10, 11]]
+    else:
+        # The final expanded page (11) is beyond this segment's visible history.
+        assert p.gather_pages.tolist() == [0, 4, 5, 10]
+        assert p.block_table.shape == (1, 16)
+        assert p.gather_pages[p.block_table[0, :3].long()].tolist() == [4, 5, 10]
+        assert not p.block_table[0, 3:].any()
 
 
 @patch("vllm_ascend.models.minimax_m3.msa_m3.get_current_vllm_config")
@@ -2784,6 +2847,187 @@ def test_sparse_attn_decode_npu_forwards_runtime_metadata(
     assert kwargs["return_softmax_lse"] is False
     assert "is_packed_gqa" not in kwargs
     assert torch.equal(output, torch.ones_like(output))
+
+
+def test_pcp_dcp_mixed_batch_maps_local_fragments_and_decodes_into_one_gather(monkeypatch):
+    device = torch.device("cpu")
+    monkeypatch.setattr(msa_m3_module, "get_dcp_group", lambda: SimpleNamespace(ranks=[8, 0]))
+    builder = _make_sparse_builder(device, pcp_size=2, dcp_size=2, interleave=128)
+    global_table = torch.tensor([[5, 99, 99], [7, 2, 4]], dtype=torch.int32)
+    # Request 0 decodes; request 1 has two noncontiguous PCP query fragments.
+    # The local batch contains a different set of rows than the global senders.
+    common = _create_common_attn_metadata(BatchSpec([129, 393, 651], [1, 10, 14]), 128, device)
+    common.block_table_tensor = global_table[[0, 1, 1]]
+    common.pcp_cache_group_idx = 0
+    common.pcp_context = SimpleNamespace(
+        global_batch=SimpleNamespace(is_prefilling_np=[False, True], num_reqs=2),
+        global_block_tables=(torch.cat((global_table, torch.full_like(global_table[:1], 123))),),
+        global_block_table_num_blocks=torch.tensor([[1, 3]]),
+        local_num_tokens=25,
+    )
+    common.slot_mapping = torch.arange(50, dtype=torch.int32)
+    md = builder.build(0, common)
+    assert md.pcp_kv_gather and md.slot_mapping is common.slot_mapping
+    assert md.pcp_dcp_local_pages.tolist() == [2, 4, 5, 7]
+    assert md.decode.block_table[0, :2].tolist() == [6, 2]
+    assert md.prefill.block_table.tolist() == [[7, 3, 4, 0, 5, 1]] * 2
+    assert md.prefill.context_lens.tolist() == [383, 637]
+    assert md.prefill.dcp_local_pages is None
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_pcp_decode_writes_rank_major_or_canonical_slots(monkeypatch, mock_gbsa_ops, dcp_size):
+    device = torch.device("cpu")
+    monkeypatch.setattr(msa_m3_module, "get_dcp_group", lambda: SimpleNamespace(ranks=[0, 8]))
+    builder = _make_sparse_builder(device, pcp_size=2, dcp_size=dcp_size, interleave=128)
+    common = _create_common_attn_metadata(BatchSpec([129], [1]), 128, device)
+    common.slot_mapping = torch.tensor([73, -1], dtype=torch.int32)
+    common.pcp_context = SimpleNamespace(global_batch=SimpleNamespace(is_prefilling_np=[False]), local_num_tokens=1)
+    md = builder.build(0, common)
+    assert md.pcp_kv_gather == (dcp_size == 1)
+    assert md.slot_mapping.tolist() == ([73, -1] if dcp_size == 1 else [73])
+    assert md.pcp_dcp_local_pages is None
+
+
+def test_dcp_prefill_gathers_shared_prefix_and_ragged_histories_in_logical_order():
+    # The requests share their first pair of logical pages. The last table entry is stale.
+    table = torch.tensor([[4, 1, 7], [4, 3, 99]], dtype=torch.int32)
+    pages, compact = AscendMiniMaxM3SparseMetadataBuilder._build_dcp_prefill_tables(table, torch.tensor([5, 3]), 5, 2)
+    key = torch.arange(8).view(8, 1, 1, 1)
+    impl = SimpleNamespace(dcp=MagicMock())
+
+    def gather(packed, dim):
+        banks = torch.cat((packed, packed + 100), dim=dim)
+        return banks.transpose(0, 1).contiguous().transpose(0, 1)
+
+    impl.dcp._dcp_all_gather.side_effect = gather
+    cache = AscendMiniMaxM3SparseImpl._gather_dcp_prefill_cache(impl, (key, key + 10), pages)
+    assert cache.is_contiguous()
+    for row, expected in enumerate(([4, 104, 1, 101, 7], [4, 104, 3])):
+        keys, values = cache[:, compact[row, : len(expected)].long(), 0, 0, 0]
+        torch.testing.assert_close(keys, torch.tensor(expected))
+        torch.testing.assert_close(values, keys + 10)
+
+
+@pytest.mark.parametrize("dcp_size,interleave", [(2, 128), (2, 256), (4, 256)])
+def test_dcp_sparse_tables_match_manager_slots_across_pages(dcp_size, interleave):
+    # Two 256-token manager pages per request, each split into 128-token kernel pages.
+    manager = torch.tensor([[4, 1], [4, 6]], dtype=torch.int32)
+    kernel_table = (manager.unsqueeze(-1) * 2 + torch.arange(2, dtype=torch.int32)).flatten(1)
+    blocks_per_interleave = interleave // 128
+    lengths = [2 * dcp_size + 1, 3]
+    pages, compact = AscendMiniMaxM3SparseMetadataBuilder._build_dcp_prefill_tables(
+        kernel_table, torch.tensor(lengths), max(lengths), dcp_size, blocks_per_interleave
+    )
+    device = torch.device("cpu")
+    builder = _make_sparse_builder(device, dcp_size=dcp_size, interleave=interleave)
+    common = _create_common_attn_metadata(BatchSpec([n * 128 for n in lengths], [8, 8]), 128, device)
+    common.block_table_tensor = kernel_table
+    metadata = builder.build(0, common).decode
+    assert metadata.decode_query_len == 8 and metadata.dcp_blocks_per_interleave == blocks_per_interleave
+    decode = metadata.block_table
+    # Check the read tables against the MRV2 slot writer's token arithmetic.
+    for row, length in enumerate(lengths):
+        for block in range(length):
+            manager_col, offset = divmod(block * 128, 256 * dcp_size)
+            stripe, stripe_offset = divmod(offset, interleave)
+            local_stripe, owner = divmod(stripe, dcp_size)
+            local_offset = local_stripe * interleave + stripe_offset
+            page = manager[row, manager_col].item() * 2 + local_offset // 128
+            assert decode[row, block].item() == page
+            bank, index = divmod(compact[row, block].item(), pages.numel())
+            assert bank == owner and pages[index].item() == page
+        assert not compact[row, length:].any()
+    replay = builder._dcp_decode_block_table(kernel_table + 2)
+    assert replay.data_ptr() == decode.data_ptr()
+    assert replay[0, 0] == kernel_table[0, 0] + 2
+
+
+@pytest.mark.parametrize("interleave", [1, 64, 192])
+def test_dcp_sparse_interleave_requires_a_whole_sparse_block(interleave):
+    with pytest.raises(ValueError, match="each block has one owner"):
+        _make_sparse_builder(torch.device("cpu"), dcp_size=2, interleave=interleave)
+
+
+def test_dcp_sparse_requires_one_kernel_page_per_index_block():
+    with pytest.raises(ValueError, match="kernel page size 64"):
+        _make_sparse_builder(torch.device("cpu"), dcp_size=2, interleave=128, kernel_block_size=64)
+
+
+def test_dcp_prefill_gathers_fp8_pages_verbatim():
+    bits = torch.tensor([0x00, 0x7F, 0x80, 0xFF], dtype=torch.uint8).view(2, 2, 1, 1)
+    key, value = bits.view(torch.float8_e4m3fn), bits.flip(1).view(torch.float8_e4m3fn)
+    group = MagicMock()
+    group._dcp_all_gather.side_effect = lambda packed, dim: torch.cat((packed, packed), dim=dim)
+    pages = torch.tensor([1, 0])
+    cache = AscendMiniMaxM3SparseImpl._gather_dcp_prefill_cache(SimpleNamespace(dcp=group), (key, value), pages)
+    assert group._dcp_all_gather.call_args.args[0].dtype == torch.uint8
+    assert cache.dtype == torch.float8_e4m3fn
+    assert torch.equal(cache.view(torch.uint8), torch.stack((bits, bits.flip(1)))[:, [1, 0, 1, 0]])
+
+
+@pytest.mark.parametrize(
+    "device_type,kv_dtype,precision",
+    [
+        (AscendDeviceType.A3, torch.bfloat16, 0),
+        (AscendDeviceType.A3, torch.float16, 0),
+        (AscendDeviceType.A5, torch.bfloat16, 1),
+        (AscendDeviceType.A5, torch.float16, 0),
+        (AscendDeviceType.A5, torch.float8_e4m3fn, 0),
+    ],
+)
+@pytest.mark.parametrize("pcp_size,stripe,rank,visible", [(1, 1, 0, [0, 6]), (1, 2, 1, [6]), (2, 1, 0, [0, 6])])
+def test_native_dcp_decode_masks_causal_boundary_and_empty_rank(
+    mock_gbsa_ops, monkeypatch, device_type, kv_dtype, precision, pcp_size, stripe, rank, visible
+):
+    profile = get_hardware_profile(device_type)
+    monkeypatch.setattr(msa_m3_npu_module, "get_current_hardware_profile", lambda: profile)
+    fp8 = kv_dtype == torch.float8_e4m3fn
+    q = torch.ones((2, 1, 128), dtype=torch.bfloat16 if fp8 else kv_dtype)
+    dcp = object.__new__(DCPImplMixin)
+    dcp.dcp_size, dcp.dcp_rank = 2, rank
+    dcp.pcp_group = SimpleNamespace(world_size=pcp_size)
+    dcp._dcp_all_gather = MagicMock(return_value=q.repeat(1, 2, 1))
+    dcp._merge_dcp_attention_output = MagicMock(side_effect=lambda partial, lse: partial[:, :1])
+    metadata_op, attention_op = mock_gbsa_ops
+    heads = 2 // pcp_size
+    attention_op.return_value = (torch.ones((2, heads, 128), dtype=q.dtype), torch.ones(2, heads, 1))
+    metadata_cache = {}
+    output = torch.empty_like(q)
+
+    # Block 6 becomes visible at token 769. Block 0 is outside the first token's TopK prefix.
+    minimax_m3_sparse_attn_decode_npu(
+        q,
+        torch.zeros((2, 4, 128, 1, 128), dtype=kv_dtype),
+        torch.tensor([[[1, 6, 0], [1, 6, 0]]], dtype=torch.int32),
+        torch.arange(4, dtype=torch.int32).view(-1, 1, stripe).expand(-1, 2, -1).reshape(1, 8),
+        torch.tensor([769], dtype=torch.int32),
+        num_kv_heads=1,
+        sm_scale=0.5,
+        output=output,
+        decode_query_len=2,
+        select_num_idx=torch.tensor([[2, 3]], dtype=torch.int32),
+        gbsa_metadata_cache=metadata_cache,
+        dcp=dcp,
+        dcp_blocks_per_interleave=stripe,
+    )
+
+    indices, counts = metadata_op.call_args.args[:2]
+    assert indices.tolist() == [[[-1, -1, -1], visible + [-1] * (3 - len(visible))]]
+    assert counts.tolist() == [[0, len(visible)]]
+    for op in (metadata_op, attention_op):
+        assert op.call_args.kwargs["softmax_precision"] == precision
+        assert op.call_args.kwargs["quant_mode"] == (5 if fp8 else 0)
+    assert attention_op.call_args.args[0].dtype == kv_dtype
+    assert attention_op.call_args.args[0].shape[1] == heads
+    assert dcp._dcp_all_gather.call_count == int(pcp_size == 1)
+    assert attention_op.call_args.kwargs["return_softmax_lse"] is True
+    assert not metadata_cache
+    partial, lse = dcp._merge_dcp_attention_output.call_args.args
+    assert lse is attention_op.return_value[1]
+    assert torch.all(partial[0] == 0) and torch.isneginf(lse[0]).all()
+    assert torch.all(partial[1] == 1) and torch.all(lse[1] == 1)
+    torch.testing.assert_close(output, partial[:, :1])
 
 
 @pytest.mark.parametrize("shape,dtype", [((2,), torch.int64), ((2, 1), torch.int64), ((3,), torch.int32)])

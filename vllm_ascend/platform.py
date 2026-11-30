@@ -2385,9 +2385,7 @@ def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     if vllm_config.parallel_config.decode_context_parallel_size > 1 and not model_supports_dcp(
         vllm_config.model_config
     ):
-        raise ValueError(
-            "Decode Context Parallelism (DCP) is not supported for GQA/MQA models. Only MLA and SFA models support DCP."
-        )
+        raise ValueError("Decode Context Parallelism (DCP) is not supported for GQA/MQA models.")
 
 
 def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:

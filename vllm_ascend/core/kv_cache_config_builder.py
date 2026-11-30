@@ -32,10 +32,12 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_kv_cache_spec_kind,
 )
 
+from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3IndexerDCPSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_layerwise_offload_config,
     get_spec_reuse_rules,
@@ -78,6 +80,7 @@ from vllm_ascend.models.step5.cache_config import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
+from vllm_ascend.utils import model_uses_msa
 
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
@@ -103,6 +106,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             # vLLM's generic grouping promotes local-attention specs before it
             # groups, so the Ascend layouts must see the same promoted specs.
             unify_hybrid_kv_cache_specs(kv_cache_spec)
+
+        if model_uses_msa(vllm_config.model_config) and vllm_config.parallel_config.decode_context_parallel_size > 1:
+            minimax_groups = _get_minimax_dcp_draft_groups(kv_cache_spec)
+            if minimax_groups is not None:
+                return minimax_groups
 
         if any(is_glm5_next_cache_spec(spec) for spec in kv_cache_spec.values()):
             return get_glm5_next_kv_cache_groups(vllm_config, kv_cache_spec)
@@ -206,6 +214,29 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if _is_deepseek_v4_groups(kv_cache_groups):
             return _deepseek_v4_pool_bytes_per_block(kv_cache_groups)
         return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
+
+
+def _get_minimax_dcp_draft_groups(specs: dict[str, KVCacheSpec]) -> list[KVCacheGroupSpec] | None:
+    # Target attention and its Indexer share logical DCP pages. The draft
+    # uses full-sequence positions and its own block table.
+    target, draft = {}, {}
+    target_types = (FullAttentionSpec, AscendSFAIndexerCacheSpec, AscendMiniMaxM3IndexerDCPSpec)
+    for name, spec in specs.items():
+        if not spec.is_draft and spec.dcp_sharded and type(spec) in target_types:
+            target[name] = spec
+        elif spec.is_draft and not spec.dcp_sharded and type(spec) in (FullAttentionSpec, SlidingWindowSpec):
+            draft[name] = spec
+        else:
+            return None
+    if not target or not draft:
+        return None
+    groups = []
+    for layers in (target, draft):
+        uniform = UniformTypeKVCacheSpecs.from_specs(layers)
+        if uniform is None:
+            return None
+        groups.append(KVCacheGroupSpec(layer_names=list(layers), kv_cache_spec=uniform))
+    return groups
 
 
 def _get_replicated_draft_pools(

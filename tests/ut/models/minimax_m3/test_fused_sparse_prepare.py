@@ -20,7 +20,6 @@ def make_layer():
     norm = SimpleNamespace(variance_epsilon=1e-6, weight=torch.zeros(128))
     return SimpleNamespace(
         use_dspark=False,
-        use_pcp=False,
         indexer_proj=None,
         head_dim=128,
         idx_head_dim=128,
@@ -34,14 +33,13 @@ def make_layer():
 
 @pytest.mark.parametrize(
     "unsupported",
-    [None, "dtype", "cpu", "positions", "heads", "rope", "eps", "triton", "large_batch", "cache_dtype", "pcp"],
+    [None, "dtype", "cpu", "positions", "heads", "rope", "eps", "triton", "large_batch", "cache_dtype"],
 )
 @pytest.mark.parametrize("use_dspark", [False, True])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_fusion_guard(unsupported, use_dspark, cache_dtype):
     layer = make_layer()
     layer.use_dspark = use_dspark
-    layer.use_pcp = unsupported == "pcp"
     layer.kv_cache_torch_dtype = cache_dtype
     hidden = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=(4, 128))
     positions = torch.zeros(4, dtype=torch.int64)
@@ -155,7 +153,8 @@ def test_fused_op_routes_to_layer_and_fake_has_no_side_effects():
 
 
 @pytest.mark.parametrize("use_dspark", [False, True])
-def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
+@pytest.mark.parametrize("index_shards", [1, 8])
+def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark, index_shards):
     layer = make_layer()
     layer.use_dspark = use_dspark
     layer.layer_name = "main"
@@ -169,14 +168,16 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
         return "topk"
 
     layer.indexer = Mock(side_effect=run_indexer)
-    layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=[index_cache], context_parallel_size=1)
+    layer.indexer.index_cache = SimpleNamespace(
+        prefix="index", kv_cache=[index_cache], context_parallel_size=index_shards
+    )
     layer.impl = SimpleNamespace(forward=Mock(side_effect=lambda *args: order.append("attention")))
     layer._insert_kv = Mock(side_effect=AssertionError("duplicate cache insertion"))
     layer.rotary_emb.cos_sin_cache = torch.empty(32, 64)
     main_slots, index_slots = torch.tensor([3, -1, 8]), torch.tensor([7, 2, -1])
     context = SimpleNamespace(
         attn_metadata={
-            "main": SimpleNamespace(slot_mapping=main_slots, num_actual_tokens=3),
+            "main": SimpleNamespace(slot_mapping=main_slots, num_actual_tokens=3, pcp_kv_gather=False),
             "index": SimpleNamespace(slot_mapping=index_slots),
         }
     )
@@ -191,12 +192,15 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
     with (
         patch.dict("sys.modules", {"vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache": module}),
         patch("vllm_ascend.models.minimax_m3.minimax_m3.get_forward_context", return_value=context),
+        patch("vllm_ascend.models.minimax_m3.minimax_m3.get_tp_group", return_value=SimpleNamespace(rank_in_group=3)),
     ):
         MiniMaxM3SparseAttention._run_fused_sparse_attention(layer, torch.empty(4, 1536), torch.arange(4), q)
     assert order == ["insert", "index", "attention"]
     assert kernel.call_args.args[10] is main_slots
     assert kernel.call_args.args[11] is index_slots
     assert kernel.call_args.args[12] == 3
+    assert kernel.call_args.kwargs["index_context_parallel_size"] == index_shards
+    assert kernel.call_args.kwargs["index_context_parallel_rank"] == (3 if index_shards > 1 else 0)
     layer._insert_kv.assert_not_called()
 
 
@@ -250,3 +254,16 @@ def test_pcp_exchanges_all_cache_rows_before_index_ownership(index_shards, local
     assert torch.equal(index_write.call_args.args[2], index_slots)
     if index_shards > 1:
         assert index_write.call_args.args[3:] == (index_shards, 1)
+
+
+def test_fused_pcp_step_reuses_projected_inputs_before_cache_exchange():
+    layer = make_layer()
+    layer.layer_name = "main"
+    layer._sparse_prepare = Mock(return_value=tuple(torch.zeros(3, 4) for _ in range(5)))
+    layer._run_sparse_attention = Mock()
+    context = SimpleNamespace(attn_metadata={"main": SimpleNamespace(pcp_kv_gather=True)})
+    qkv, index_qk, positions, output = torch.zeros(3, 32), torch.zeros(3, 8), torch.arange(3), torch.empty(3, 16)
+    with patch("vllm_ascend.models.minimax_m3.minimax_m3.get_forward_context", return_value=context):
+        MiniMaxM3SparseAttention._run_fused_sparse_attention(layer, qkv, positions, output, index_qk)
+    layer._sparse_prepare.assert_called_once_with(positions, qkv, index_qk)
+    layer._run_sparse_attention.assert_called_once_with(*layer._sparse_prepare.return_value, output)
