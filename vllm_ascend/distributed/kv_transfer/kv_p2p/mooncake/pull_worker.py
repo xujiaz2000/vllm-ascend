@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_interface import (
+    AscendMiniMaxM3IndexerDCPSpec,
     AscendSFAIndexerCacheSpec,
     is_circular_kv_cache_spec,
 )
@@ -420,6 +421,14 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 layer_index_pairs.append(layer_pair)
                 matched_local_layer_indices.add(local_layer_index)
                 local_spec_index = self.spec_indices[local_layer_index]
+                spec = self.kv_cache_specs[local_spec_index]
+                # A full FP8 M3 index page and a BF16 TP2 shard have the same byte length.
+                if (
+                    isinstance(spec, AscendSFAIndexerCacheSpec)
+                    and layer_name.endswith(".index_cache")
+                    and self.block_shapes[local_layer_index] != pp_metadata.block_shapes[remote_layer_index]
+                ):
+                    raise ValueError(f"Mooncake MiniMax M3 index cache layout mismatch for layer {layer_name!r}")
                 layout_key = (
                     local_spec_index,
                     pp_metadata.dcp_sharded[remote_layer_index],
@@ -430,7 +439,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     raw_tp_rank_groups = self._get_layer_remote_tp_rank_groups(
                         local_layer_index,
                         remote_layer_index,
-                        self.kv_cache_specs[local_spec_index],
+                        spec,
                         pp_metadata,
                         remote_metadata.pcp_size,
                         remote_metadata.tp_size,
@@ -476,6 +485,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_dcp_size: int,
     ) -> list[list[int]]:
         """Infer one matched layer's TP strategy and remote rank groups."""
+        if isinstance(spec, AscendMiniMaxM3IndexerDCPSpec):
+            if self.tp_size != remote_tp_size:
+                raise ValueError("MiniMax M3 index cache shards require matching producer and consumer TP sizes")
+            # Only PCP replicas of this TP rank own the same interleaved token rows.
+            start = self.tp_rank * remote_pcp_size
+            return [list(range(start, start + remote_pcp_size))]
         if isinstance(spec, MambaSpec):
             if getattr(spec, "tp_replicated", False):
                 # PLE keeps the complete state on every PCP/TP worker.

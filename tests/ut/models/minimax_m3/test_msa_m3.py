@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
@@ -397,19 +398,45 @@ def test_pcp_sharded_indexer_reads_local_segments_and_keeps_write_slots(tp, monk
 
 @pytest.mark.parametrize(
     ("main_dcp", "transfer", "message"),
-    [(2, False, "decode_context_parallel_size=1"), (1, True, "local KV storage")],
+    [
+        (2, None, "decode_context_parallel_size=1"),
+        (1, KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_producer"), None),
+        (1, KVTransferConfig(kv_connector="MooncakePullConnector", kv_role="kv_consumer"), None),
+        (1, KVTransferConfig(kv_connector="MooncakeConnectorV1", kv_role="kv_consumer"), "direct Mooncake pull"),
+        (
+            1,
+            KVTransferConfig(
+                kv_connector="MooncakeConnectorV2",
+                kv_role="kv_producer",
+                kv_connector_extra_config={"use_layerwise": True},
+            ),
+            "direct Mooncake pull",
+        ),
+        (1, KVTransferConfig(kv_connector="MultiConnector", kv_role="kv_consumer"), "direct Mooncake pull"),
+        (
+            1,
+            KVTransferConfig(
+                kv_connector="MooncakePullConnector", kv_role="kv_consumer", kv_connector_module_path="custom.connector"
+            ),
+            "direct Mooncake pull",
+        ),
+    ],
 )
-def test_indexer_sharding_rejects_incompatible_cache_addressing(main_dcp, transfer, message, monkeypatch):
+def test_indexer_sharding_cache_addressing(main_dcp, transfer, message, monkeypatch):
     config = _make_vllm_config()
     config.cache_config = SimpleNamespace(block_size=128)
     config.parallel_config.tensor_parallel_size = 8
     config.parallel_config.decode_context_parallel_size = main_dcp
     config.additional_config = {"enable_minimax_m3_indexer_dcp": True}
-    config.kv_transfer_config = SimpleNamespace(is_kv_transfer_instance=transfer)
+    config.kv_transfer_config = transfer
     monkeypatch.setattr(msa_m3_module, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(msa_m3_module, "_CANN_INDEX_SCORE_AVAILABLE", True)
-    with pytest.raises(ValueError, match=message):
-        AscendMiniMaxM3IndexerCache(128, "index_cache")
+    if message:
+        with pytest.raises(ValueError, match=message):
+            AscendMiniMaxM3IndexerCache(128, "index_cache")
+    else:
+        cache = AscendMiniMaxM3IndexerCache(128, "index_cache")
+        assert isinstance(cache.get_kv_cache_spec(config), AscendMiniMaxM3IndexerDCPSpec)
 
 
 def test_minimax_m3_sparse_custom_op_registered() -> None:

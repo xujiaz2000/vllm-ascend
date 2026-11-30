@@ -345,6 +345,13 @@ On the BF16 decode path with PCP1, the main QKV projection and cache preparation
 on a separate NPU stream alongside the score reduction and TopK. With PCP enabled,
 the main and Indexer cache rows use the combined PCP exchange.
 
+For disaggregated MRV2 serving, configure both Prefill and Decode with
+`MooncakeConnectorV2` in its default pull mode (or `MooncakePullConnector`).
+Set `enable_minimax_m3_indexer_dcp` to `true` on both services and use the same
+TP size, for example TP4 on both sides with PP4 on Prefill and PP1 on Decode.
+Decode pulls each layer's Index K pages from the Prefill worker with the same TP
+rank. At TP4 each transfer copies 8 KiB of BF16 index keys per logical page.
+
 ### 5.2 Multi-Node Deployment
 
 Multi-node deployment spreads one data-parallel group across multiple hosts. Every host runs Prefill and Decode in the same engine instance (PD colocation), and the hosts join one distributed group. Both nodes use DSpark speculative decoding with seven draft tokens. Configure the host-specific values at the beginning of each node script before starting the service.
