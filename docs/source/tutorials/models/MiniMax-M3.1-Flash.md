@@ -327,6 +327,19 @@ The examples enable graph execution for the target model on both platforms. A3 a
 
     Expected result: `200`. Send requests to port `11223` with model name `minimax-m3.1-flash`. If startup is still in progress or fails, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails).
 
+#### PCP and Indexer context sharding
+
+For the Flash target on a single A3 node, use MRV2 with `--prefill-context-parallel-size 2`,
+`--data-parallel-size 1` and `--decode-context-parallel-size 1`. TP4 uses eight devices
+and TP8 uses sixteen. Omit `--speculative-config` to run the target alone.
+
+PCP exchanges the prepared cache rows across prefill ranks. By default each TP rank keeps
+the full Indexer history. To split the Indexer keys among TP ranks, add
+`"enable_minimax_m3_indexer_dcp": true` to the existing `--additional-config` object.
+This option supports TP2, TP4 and TP8. Prefill uses CANN `MsaIndexScore` and requires
+BF16 Indexer storage, a head dimension of 128 and a block size of 128 tokens. Main K/V stays head-parallel.
+At TP8 each rank stores 16 of the 128 index keys per page.
+
 ### 5.2 Multi-Node Deployment
 
 Multi-node deployment spreads one data-parallel group across multiple hosts. Every host runs Prefill and Decode in the same engine instance (PD colocation), and the hosts join one distributed group. Both nodes use DSpark speculative decoding with seven draft tokens. Configure the host-specific values at the beginning of each node script before starting the service.

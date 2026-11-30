@@ -49,7 +49,7 @@ def test_zero_logical_blocks(width: int) -> None:
     "change,message",
     [
         ({"score_shape": (2, 32)}, "float32 tensor"),
-        ({"score_dtype": torch.float16}, "float32 tensor"),
+        ({"score_dtype": torch.bfloat16}, "float32 tensor"),
         ({"context_shape": (1, 2)}, "context length"),
         ({"context_dtype": torch.float32}, "context length"),
         ({"context_device": "cpu"}, "same device"),
@@ -123,17 +123,20 @@ def test_block_boundaries(context_dtype: torch.dtype, query_len: int, topk: int,
 )
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("init_blocks,local_blocks", [(0, 0), (1, 2)])
-def test_decode_topk_varying_runtime_parameters(strided: bool, init_blocks: int, local_blocks: int) -> None:
+@pytest.mark.parametrize("score_dtype", [torch.float16, torch.float32])
+def test_decode_topk_varying_runtime_parameters(
+    strided: bool, init_blocks: int, local_blocks: int, score_dtype: torch.dtype
+) -> None:
     # Keep model configuration fixed while varying batch shape, widths and MTP.
     heads, topk, block_size = 4, 16, 128
     for requests, query_len, logical_blocks, width in [(1, 1, 3, 4), (3, 4, 17, 32), (2, 1, 8, 16)]:
         tokens = requests * query_len
         reference = torch.arange(heads * tokens * width, dtype=torch.float32).view(heads, tokens, width)
         context = torch.arange(requests, dtype=torch.int32) * block_size + block_size - 1
-        score = reference.to("npu")
+        score = reference.to("npu", dtype=score_dtype)
         context_npu = context.to("npu")
         if strided:
-            score_storage = torch.empty((heads, tokens, width * 2), dtype=torch.float32, device="npu")
+            score_storage = torch.empty((heads, tokens, width * 2), dtype=score_dtype, device="npu")
             score = score_storage[..., ::2]
             score.copy_(reference)
             context_storage = torch.empty(requests * 2, dtype=torch.int32, device="npu")
@@ -143,6 +146,8 @@ def test_decode_topk_varying_runtime_parameters(strided: bool, init_blocks: int,
         indices, counts = index_decode_topk_fused(
             score, context_npu, query_len, topk, logical_blocks, init_blocks, local_blocks
         )
+        if score_dtype == torch.float16:
+            torch.testing.assert_close(score.float().cpu(), reference, rtol=0, atol=0)
         indices, counts = indices.cpu(), counts.cpu()
         assert indices.dtype == torch.int32
         assert counts.dtype == torch.int32

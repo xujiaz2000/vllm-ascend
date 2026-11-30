@@ -42,8 +42,10 @@ from vllm.config import (
 )
 from vllm.distributed import (
     get_ep_group,
+    get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
@@ -97,6 +99,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from vllm_ascend.attention.context_parallel.sfa_dcp_utils import as_byte_view
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -314,6 +317,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 
         vllm_config = get_current_vllm_config()
         self.layer_name = f"{prefix}.attn"
+        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_layer_kv_cache_dtypes(
             cache_config,
             prefix,
@@ -379,10 +383,25 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         assert isinstance(main_meta, AscendMiniMaxM3SparseMetadata)
         assert isinstance(index_meta, AscendMiniMaxM3IndexerMetadata)
 
-        from vllm_ascend.device.device_op import DeviceOperator
-
         key_cache, value_cache = self.kv_cache
+        index_cache = self.indexer.index_cache
+        idx_cache = index_cache.kv_cache
+        if isinstance(idx_cache, (tuple, list)):
+            idx_cache = idx_cache[0]
         num_tokens = main_meta.num_actual_tokens
+        if main_meta.pcp_kv_gather:
+            # PCP ranks keep local queries and exchange the cache rows in slot order.
+            group = get_pcp_group()
+            local_rows = main_meta.slot_mapping.numel() // group.world_size
+            caches = (key_cache, value_cache, idx_cache)
+            packed = [
+                as_byte_view(_cast_for_cache(row[:local_rows], cache)).flatten(1)
+                for row, cache in zip((key, value, index_key), caches)
+            ]
+            gathered = group.all_gather(torch.cat(packed, dim=-1), dim=0)
+            parts = gathered.split([row.shape[-1] for row in packed], dim=-1)
+            key, value, index_key = [part.contiguous().view(cache.dtype) for part, cache in zip(parts, caches)]
+            num_tokens = gathered.shape[0]
         k_insert = key[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
         v_insert = value[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
         k_insert = _cast_for_cache(k_insert, key_cache)
@@ -395,9 +414,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             main_meta.slot_mapping[:num_tokens],
         )
 
-        idx_cache = self.indexer.index_cache.kv_cache
-        if isinstance(idx_cache, (tuple, list)):
-            idx_cache = idx_cache[0]
+        if index_cache.context_parallel_size > 1:
+            from vllm_ascend.models.minimax_m3.ops.indexer_dcp import scatter_index_shard
+
+            tp = get_tp_group()
+            scatter_index_shard(
+                idx_cache, index_key[:num_tokens], index_meta.slot_mapping[:num_tokens], tp.world_size, tp.rank_in_group
+            )
+            return
         _scatter_index_cache(
             idx_cache,
             index_key[:num_tokens],
@@ -486,6 +510,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # retain the fallback beyond the validated range.
         return (
             HAS_TRITON
+            # The fused writer inserts rank-local rows before PCP can exchange them.
+            and not self.use_pcp
             and hidden_states.shape[0] <= _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS
             and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
@@ -519,6 +545,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         index_cache = self.indexer.index_cache.kv_cache
         if isinstance(index_cache, (tuple, list)):
             index_cache = index_cache[0]
+        index_context_size = self.indexer.index_cache.context_parallel_size
         query, index_query = minimax_qknorm_rope_cache(
             qkv,
             self.rotary_emb.cos_sin_cache,
@@ -538,6 +565,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.num_idx_heads,
             self.q_norm.variance_epsilon,
             index_packed=index_qk,
+            index_context_parallel_size=index_context_size,
+            index_context_parallel_rank=get_tp_group().rank_in_group if index_context_size > 1 else 0,
         )
         topk_idx = self.indexer(index_query)
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)

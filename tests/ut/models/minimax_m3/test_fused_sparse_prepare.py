@@ -9,6 +9,8 @@ import torch
 
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3SparseAttention
 from vllm_ascend.models.minimax_m3.msa_m3 import (
+    AscendMiniMaxM3IndexerMetadata,
+    AscendMiniMaxM3SparseMetadata,
     minimax_m3_fused_sparse_forward,
     minimax_m3_fused_sparse_forward_fake,
 )
@@ -18,6 +20,7 @@ def make_layer():
     norm = SimpleNamespace(variance_epsilon=1e-6, weight=torch.zeros(128))
     return SimpleNamespace(
         use_dspark=False,
+        use_pcp=False,
         indexer_proj=None,
         head_dim=128,
         idx_head_dim=128,
@@ -31,13 +34,14 @@ def make_layer():
 
 @pytest.mark.parametrize(
     "unsupported",
-    [None, "dtype", "cpu", "positions", "heads", "rope", "eps", "triton", "large_batch", "cache_dtype"],
+    [None, "dtype", "cpu", "positions", "heads", "rope", "eps", "triton", "large_batch", "cache_dtype", "pcp"],
 )
 @pytest.mark.parametrize("use_dspark", [False, True])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_fusion_guard(unsupported, use_dspark, cache_dtype):
     layer = make_layer()
     layer.use_dspark = use_dspark
+    layer.use_pcp = unsupported == "pcp"
     layer.kv_cache_torch_dtype = cache_dtype
     hidden = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=(4, 128))
     positions = torch.zeros(4, dtype=torch.int64)
@@ -165,7 +169,7 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
         return "topk"
 
     layer.indexer = Mock(side_effect=run_indexer)
-    layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=[index_cache])
+    layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=[index_cache], context_parallel_size=1)
     layer.impl = SimpleNamespace(forward=Mock(side_effect=lambda *args: order.append("attention")))
     layer._insert_kv = Mock(side_effect=AssertionError("duplicate cache insertion"))
     layer.rotary_emb.cos_sin_cache = torch.empty(32, 64)
@@ -194,3 +198,55 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
     assert kernel.call_args.args[11] is index_slots
     assert kernel.call_args.args[12] == 3
     layer._insert_kv.assert_not_called()
+
+
+@pytest.mark.parametrize("index_shards", [1, 4])
+@pytest.mark.parametrize("local_tokens", [0, 2])
+def test_pcp_exchanges_all_cache_rows_before_index_ownership(index_shards, local_tokens):
+    module = "vllm_ascend.models.minimax_m3.minimax_m3"
+    main_slots = torch.tensor([0 if local_tokens else -1, -1, 2, 3])
+    index_slots = torch.tensor([4 if local_tokens else -1, -1, 6, 7])
+    common = dict(
+        seq_lens=torch.tensor([2]),
+        max_seq_len=2,
+        num_actual_tokens=local_tokens,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=int(local_tokens > 0),
+        num_prefill_tokens=local_tokens,
+    )
+    metadata = {
+        "main": AscendMiniMaxM3SparseMetadata(**common, slot_mapping=main_slots, pcp_kv_gather=True),
+        "index": AscendMiniMaxM3IndexerMetadata(**common, slot_mapping=index_slots),
+    }
+    cache = torch.empty(2, 2, 4, 1, 4, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        layer_name="main",
+        kv_cache=cache,
+        num_kv_heads=1,
+        head_dim=4,
+        indexer=SimpleNamespace(
+            index_cache=SimpleNamespace(prefix="index", kv_cache=cache[0], context_parallel_size=index_shards)
+        ),
+    )
+    pcp = Mock(world_size=2)
+    pcp.all_gather.side_effect = lambda rows, dim: torch.cat((rows, rows.flip(0)), dim=dim)
+    key = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
+    with (
+        patch(f"{module}.get_forward_context", return_value=SimpleNamespace(attn_metadata=metadata)),
+        patch(f"{module}.get_pcp_group", return_value=pcp),
+        patch(f"{module}.get_tp_group", return_value=SimpleNamespace(world_size=index_shards, rank_in_group=1)),
+        patch(f"{module}.DeviceOperator.reshape_and_cache") as write_main,
+        patch(f"{module}._scatter_index_cache") as write_full,
+        patch("vllm_ascend.models.minimax_m3.ops.indexer_dcp.scatter_index_shard") as write_shard,
+    ):
+        MiniMaxM3SparseAttention._insert_kv(layer, key, key + 20, key + 40)
+    pcp.all_gather.assert_called_once()
+    gathered = key[[0, 1, 1, 0]]
+    assert torch.equal(write_main.call_args.args[0].flatten(1), gathered)
+    assert torch.equal(write_main.call_args.args[-1], main_slots)
+    index_write = write_shard if index_shards > 1 else write_full
+    assert torch.equal(index_write.call_args.args[1], gathered + 40)
+    assert torch.equal(index_write.call_args.args[2], index_slots)
+    if index_shards > 1:
+        assert index_write.call_args.args[3:] == (index_shards, 1)

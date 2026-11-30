@@ -28,7 +28,7 @@ to zero, and keyword-only `sort_indices`, which defaults to False.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `score` | Input/workspace | Scores `[H, B * Q, W]`; may be modified in place | float32 | ND, strided supported |
+| `score` | Input/workspace | Scores `[H, B * Q, W]`. FP32 may be modified in place. FP16 is widened into a separate workspace before applying forced-block priorities. | float16 or float32 | ND, strided supported |
 | `context_lens` | Input | Context lengths before the current queries, `[B]` | int32/int64 | ND, strided supported |
 | `decode_query_len` | Attribute | Uniform query length `Q > 0` | Python int | Scalar |
 | `topk` | Attribute | Number of output slots `K > 0` | Python int | Scalar |

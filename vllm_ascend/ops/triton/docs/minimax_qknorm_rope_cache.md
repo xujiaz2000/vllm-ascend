@@ -20,7 +20,8 @@
 | `positions` | Input | Token positions, rank 1 | integer |
 | `q_weight`, `k_weight`, `index_q_weight`, `index_k_weight` | Input | Gemma RMSNorm weights. All four epsilons must match | floating |
 | `key_cache`, `value_cache` | Output | Main cache `[num_blocks, block_size, heads, head_dim]` | bfloat16 or float8_e4m3fn |
-| `index_cache` | Output | Index cache `[num_blocks, block_size, head_dim]` | bfloat16 or float8_e4m3fn |
+| `index_cache` | Output | Index cache `[num_blocks, block_size, head_dim]`. With TP-sharded BF16 Index K, the physical page holds `128 / TP` rows. | bfloat16 or float8_e4m3fn |
+| `index_context_parallel_size`, `index_context_parallel_rank` | Attribute | TP shard count and owning rank for index writes. Defaults are 1 and 0. | int |
 | `slot_mapping`, `index_slot_mapping` | Input | Independent main and index slots. Negative slots are not written | integer |
 | query, index query | Output | Materialized queries only | bfloat16 / index cache dtype |
 

@@ -19,7 +19,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3IndexerDCPSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
 from vllm_ascend.models.minimax_m3 import msa_m3 as msa_m3_module
@@ -314,6 +314,68 @@ def _make_indexer_builder(
         vllm_config,
         device,
     )
+
+
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_pcp_sharded_indexer_reads_local_segments_and_keeps_write_slots(tp, monkeypatch, mock_gbsa_ops):
+    device = torch.device("cpu")
+    config = _make_vllm_config()
+    config.cache_config = SimpleNamespace(block_size=128)
+    config.parallel_config.tensor_parallel_size = tp
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.additional_config = {"enable_minimax_m3_indexer_dcp": True}
+    config.kv_transfer_config = SimpleNamespace(is_kv_transfer_instance=False)
+    monkeypatch.setattr(msa_m3_module, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(msa_m3_module, "_CANN_INDEX_SCORE_AVAILABLE", True)
+    cache = AscendMiniMaxM3IndexerCache(128, "index_cache")
+    spec = cache.get_kv_cache_spec(config)
+    assert isinstance(spec, AscendMiniMaxM3IndexerDCPSpec)
+    assert spec.max_tp_shards == tp
+    assert spec.page_size_bytes == 128 * 128 * 2 // tp
+    assert cache.get_attn_backend().get_kv_cache_shape(3, 128, 1, spec.head_size) == (3, 128 // tp, 128)
+    assert type(spec).merge([spec, spec]) == spec
+
+    # Long decode alongside two local prefill segments. Stale tail pages must
+    # not enter the TP exchange, even when another row's history is longer.
+    common = _create_common_attn_metadata(BatchSpec([5000, 129, 2049], [1, 4, 8]), 128, device)
+    common.pcp_context = SimpleNamespace()
+    table = common.block_table_tensor
+    table[1, :2] = torch.tensor([8, 3])
+    table[2, :17] = torch.arange(17) + 7
+    table[1, 2:] = 999
+    table[2, 17:] = 999
+    original = table.clone()
+    index = AscendMiniMaxM3IndexerMetadataBuilder(spec, ["index_cache"], config, device).build(0, common)
+    main = _make_sparse_builder(device).build(0, common)
+    assert main.pcp_kv_gather
+    assert main.slot_mapping is index.slot_mapping is common.slot_mapping
+    assert index.decode is not None and torch.equal(index.decode.block_table, original[:1])
+    p = index.prefill
+    assert p is not None and p.gather_pages is not None
+    assert p.max_seq_len == 2049
+    assert p.gather_pages.tolist() == [0, 3, *range(7, 24)]
+    assert p.block_table.shape == (2, 32)
+    for row, count in enumerate((2, 17)):
+        assert torch.equal(p.gather_pages[p.block_table[row, :count].long()], original[row + 1, :count])
+        assert not p.block_table[row, count:].any()
+    assert torch.equal(table, original)
+
+
+@pytest.mark.parametrize(
+    ("main_dcp", "transfer", "message"),
+    [(2, False, "decode_context_parallel_size=1"), (1, True, "local KV storage")],
+)
+def test_indexer_sharding_rejects_incompatible_cache_addressing(main_dcp, transfer, message, monkeypatch):
+    config = _make_vllm_config()
+    config.cache_config = SimpleNamespace(block_size=128)
+    config.parallel_config.tensor_parallel_size = 8
+    config.parallel_config.decode_context_parallel_size = main_dcp
+    config.additional_config = {"enable_minimax_m3_indexer_dcp": True}
+    config.kv_transfer_config = SimpleNamespace(is_kv_transfer_instance=transfer)
+    monkeypatch.setattr(msa_m3_module, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(msa_m3_module, "_CANN_INDEX_SCORE_AVAILABLE", True)
+    with pytest.raises(ValueError, match=message):
+        AscendMiniMaxM3IndexerCache(128, "index_cache")
 
 
 def test_minimax_m3_sparse_custom_op_registered() -> None:
@@ -1099,6 +1161,7 @@ def test_a5_indexer_forward_keeps_triton_decode_branch() -> None:
         AscendMiniMaxM3IndexerCache,
         SimpleNamespace(
             prefix="layer.attn.index_cache",
+            context_parallel_size=1,
             kv_cache=torch.zeros(4, 128, 4),
         ),
     )
@@ -1176,6 +1239,7 @@ def test_triton_indexer_forward_accepts_single_return_value() -> None:
         AscendMiniMaxM3IndexerCache,
         SimpleNamespace(
             prefix="layer.attn.index_cache",
+            context_parallel_size=1,
             kv_cache=torch.zeros(4, 128, 4),
         ),
     )
@@ -1252,6 +1316,7 @@ def test_a3_indexer_forward_receives_fused_select_counts() -> None:
         AscendMiniMaxM3IndexerCache,
         SimpleNamespace(
             prefix="layer.attn.index_cache",
+            context_parallel_size=1,
             kv_cache=torch.zeros(4, 128, 4),
         ),
     )
@@ -1315,6 +1380,7 @@ def test_a5_indexer_forward_keeps_original_prefill_path() -> None:
         AscendMiniMaxM3IndexerCache,
         SimpleNamespace(
             prefix="layer.attn.index_cache",
+            context_parallel_size=1,
             kv_cache=torch.zeros(4, 128, 4),
         ),
     )
@@ -1483,6 +1549,7 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
         model_config=SimpleNamespace(),
         compilation_config=SimpleNamespace(static_forward_context={}),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
     )
     mock_kv_dtype.return_value = torch.bfloat16
     mock_sparse_impl.return_value = SimpleNamespace(name="impl")
@@ -3496,7 +3563,8 @@ def test_ascendc_index_decode_uses_full_cache_without_tp_collectives(
     impl.init_blocks = 1
     impl.local_blocks = 1
     impl.index_cache = cast(
-        AscendMiniMaxM3IndexerCache, SimpleNamespace(prefix="index", kv_cache=torch.zeros(258, 128, 4))
+        AscendMiniMaxM3IndexerCache,
+        SimpleNamespace(prefix="index", context_parallel_size=1, kv_cache=torch.zeros(258, 128, 4)),
     )
     context = _make_mrv2_padding_context() if idle_dp else SimpleNamespace(additional_kwargs={})
     context.attn_metadata = {"index": metadata}
