@@ -32,6 +32,10 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     pass
 
 
+class AscendMiniMaxM3IndexerDCPSpec(AscendSFAIndexerCacheSpec):
+    pass
+
+
 class MambaSpec(SimpleNamespace):
     pass
 
@@ -107,6 +111,7 @@ def worker():
         "pull_worker.py",
         "MooncakePullRecvingThread",
         {
+            "_build_remote_transfer_layout",
             "_get_attention_dcp_sizes",
             "_get_layer_remote_tp_rank_groups",
             "_infer_total_num_kv_heads",
@@ -127,6 +132,63 @@ def worker():
     worker.dcp_rank = 0
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     return worker
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("remote_pcp_size", [1, 2])
+def test_m3_index_shard_matches_layer_and_tp_rank_across_prefill_stages(worker, tp_size, remote_pcp_size):
+    worker.tp_size = tp_size
+    worker.dcp_size = 1
+    worker.layer_names = ["model.layers.2.attn.index_cache", "model.layers.9.attn.index_cache"]
+    worker.block_shapes = [[(128 // tp_size, 128)]] * 2
+    worker.kv_cache_specs = [AscendMiniMaxM3IndexerDCPSpec(dcp_sharded=True)]
+    worker.spec_indices = [0, 0]
+    remote = SimpleNamespace(
+        tp_size=tp_size,
+        pcp_size=remote_pcp_size,
+        dcp_size=1,
+        use_kv_pp=False,
+        metadata_by_pp_rank={
+            stage: SimpleNamespace(
+                layer_names=[name],
+                dcp_sharded=[True],
+                block_size_scales=[[1]],
+                block_shapes=[worker.block_shapes[stage]],
+            )
+            for stage, name in enumerate(worker.layer_names)
+        },
+    )
+    for rank in range(tp_size):
+        worker.tp_rank = rank
+        groups, pairs = worker._build_remote_transfer_layout(remote)
+        replicas = [rank * remote_pcp_size + pcp_rank for pcp_rank in range(remote_pcp_size)]
+        assert pairs == {0: [(0, 0)], 1: [(1, 0)]}
+        assert groups == {0: {(0, 0): [replicas]}, 1: {(1, 0): [replicas]}}
+
+    remote.tp_size = 2 * tp_size if tp_size == 2 else tp_size // 2
+    with pytest.raises(ValueError, match="TP"):
+        worker._build_remote_transfer_layout(remote)
+
+
+@pytest.mark.parametrize("local_sharded", [False, True])
+def test_m3_index_layout_rejects_same_byte_length_with_different_token_rows(worker, local_sharded):
+    # A full FP8 page and a TP2 BF16 shard both contain 16 KiB.
+    worker.tp_size, worker.dcp_size = 2, 1
+    name = "model.layers.2.attn.index_cache"
+    worker.layer_names = [name]
+    worker.spec_indices = [0]
+    spec_type = AscendMiniMaxM3IndexerDCPSpec if local_sharded else AscendSFAIndexerCacheSpec
+    worker.kv_cache_specs = [spec_type(dcp_sharded=True)]
+    worker.block_shapes = [[(64 if local_sharded else 128, 128)]]
+    remote_pp = SimpleNamespace(
+        layer_names=[name],
+        block_shapes=[[(128 if local_sharded else 64, 128)]],
+        dcp_sharded=[True],
+        block_size_scales=[[1]],
+    )
+    remote = SimpleNamespace(tp_size=2, pcp_size=1, dcp_size=1, use_kv_pp=False, metadata_by_pp_rank={0: remote_pp})
+    with pytest.raises(ValueError, match="layout mismatch"):
+        worker._build_remote_transfer_layout(remote)
 
 
 @pytest.mark.parametrize("spec_type", [FullAttentionSpec, MLAAttentionSpec, SlidingWindowSpec, SlidingWindowMLASpec])

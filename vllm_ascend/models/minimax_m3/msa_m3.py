@@ -330,8 +330,18 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
                 raise ValueError("M3 indexer DCP currently requires BF16 KV cache")
             if not _CANN_INDEX_SCORE_AVAILABLE:
                 raise ValueError("M3 indexer DCP requires CANN MsaIndexScore")
-            if config.kv_transfer_config is not None and config.kv_transfer_config.is_kv_transfer_instance:
-                raise ValueError("M3 indexer DCP requires local KV storage")
+            transfer = config.kv_transfer_config
+            if transfer is not None and transfer.is_kv_transfer_instance:
+                direct_pull = transfer.kv_connector == "MooncakePullConnector"
+                if transfer.kv_connector == "MooncakeConnectorV2":
+                    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import (
+                        MooncakeConnectorV2,
+                        MooncakePullConnector,
+                    )
+
+                    direct_pull = MooncakeConnectorV2._get_connector_cls(transfer) is MooncakePullConnector
+                if transfer.kv_connector_module_path is not None or not direct_pull:
+                    raise ValueError("M3 indexer DCP KV transfer requires direct Mooncake pull")
         self.dtype = kv_cache_torch_dtype
         self.kv_cache_dtype = kv_cache_dtype
         self.prefix = prefix

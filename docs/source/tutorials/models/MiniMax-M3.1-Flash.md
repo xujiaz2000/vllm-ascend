@@ -340,6 +340,12 @@ This option supports TP2, TP4 and TP8. Prefill uses CANN `MsaIndexScore` and req
 BF16 Indexer storage, a head dimension of 128 and a block size of 128 tokens. Main K/V stays head-parallel.
 At TP8 each rank stores 16 of the 128 index keys per page.
 
+For disaggregated MRV2 serving, use `MooncakeConnectorV2` in its default pull mode
+(or `MooncakePullConnector`) and enable Indexer DCP on both Prefill and Decode.
+Both services must use the same TP size. At TP4, each Decode rank pulls its 8 KiB
+Index K page from the matching Prefill TP rank and pipeline stage. This applies to
+a TP4/PP4 Prefill host and a global TP4/DP8/EP32 Decode service across two hosts.
+
 ### 5.2 Multi-Node Deployment
 
 Multi-node deployment spreads one data-parallel group across multiple hosts. Every host runs Prefill and Decode in the same engine instance (PD colocation), and the hosts join one distributed group. Both nodes use DSpark speculative decoding with seven draft tokens. Configure the host-specific values at the beginning of each node script before starting the service.

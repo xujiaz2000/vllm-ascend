@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransfe
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
+from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3IndexerDCPSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -1110,6 +1111,46 @@ def test_attention_address_generation_handles_partial_head_overlap() -> None:
     assert src == [1000 + 1024 + 512]
     assert dst == [6000 + 2 * 512]
     assert lengths == [512]
+
+
+@pytest.mark.parametrize("local_shards,remote_shards", [(4, 4), (1, 4), (4, 1)])
+def test_m3_indexer_transfers_only_matching_physical_pages(local_shards: int, remote_shards: int) -> None:
+    local_tokens, remote_tokens = 128 // local_shards, 128 // remote_shards
+    local_bytes, remote_bytes = local_tokens * 128 * 2, remote_tokens * 128 * 2
+    spec_type = AscendMiniMaxM3IndexerDCPSpec if local_shards > 1 else AscendSFAIndexerCacheSpec
+    spec = spec_type(
+        block_size=128, num_kv_heads=1, head_size=local_tokens, max_tp_shards=local_shards, dtype=torch.bfloat16
+    )
+    layer = "model.layers.3.attn.index_cache"
+    thread = make_thread(
+        tp_rank=2,
+        tp_size=4,
+        kv_cache_specs=[spec],
+        layer_names=[layer],
+        kv_caches_base_addr=[[1000]],
+        block_shapes=[[(local_tokens, 128)]],
+        block_lens=[[local_bytes]],
+        block_strides=[[local_bytes + 128]],
+    )
+    remote = make_pp_metadata(
+        layer_names=[layer],
+        block_shapes=[[(remote_tokens, 128)]],
+        block_lens=[[remote_bytes]],
+        block_strides=[[remote_bytes + 256]],
+        tp_base_addrs={2: [[5000]]},
+    )
+    src, dst, lengths = list[int](), list[int](), list[int]()
+    args = (0, 0, 2, 1, 4, 1, {(0, 0): [("request", [1, 2], [3, 4])]}, remote, src, dst, lengths)
+    if local_shards != remote_shards:
+        with pytest.raises(ValueError, match="whole-block length mismatch"):
+            thread._append_spec_transfer_addresses(*args)
+        assert not src and not dst and not lengths
+        return
+
+    thread._append_spec_transfer_addresses(*args)
+    assert src == [1000 + block * (local_bytes + 128) for block in (1, 2)]
+    assert dst == [5000 + block * (remote_bytes + 256) for block in (3, 4)]
+    assert lengths == [8192, 8192]
 
 
 @pytest.mark.parametrize(("local_tp", "local_pcp"), [(1, 4), (4, 1), (2, 2)])
