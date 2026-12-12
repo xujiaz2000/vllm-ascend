@@ -670,15 +670,14 @@ def minimax_m3_index_decode_sharded(
     )
 
     heads, tokens, _ = columns.shape
-    local_ids = torch.where(columns < local_page_limits[None, :, None], columns, -1)
-    if init_blocks:
-        local_ids.masked_fill_(local_ids * group.world_size + group.rank_in_group < init_blocks, -1)
     packed = pack_local_candidates(
-        local_ids.reshape(heads * tokens, 1, topk),
+        columns.reshape(heads * tokens, 1, topk),
         cast(torch.Tensor, values).reshape(heads * tokens, 1, topk),
         group.world_size,
         group.rank_in_group,
         1,
+        page_limits=local_page_limits,
+        init_blocks=init_blocks,
     )
     gathered = group.all_gather(packed, dim=0)
     first_head = group.rank_in_group * heads // group.world_size

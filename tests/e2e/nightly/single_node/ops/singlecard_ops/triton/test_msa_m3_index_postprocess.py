@@ -578,3 +578,15 @@ def test_sorted_topk_unaligned_multihead_repeated(init_blocks: int, local_blocks
                 tmp_path / f"unaligned-topk-trial-{trial}.pt",
             )
             raise
+
+
+def test_msa_pack_page_limits():
+    ids = torch.arange(16, dtype=torch.int32).repeat(4, 1, 1)
+    scores = ids.float()
+    limits = torch.tensor([0, 5], dtype=torch.int32)
+    packed = msa_m3_npu.pack_local_candidates(ids.npu(), scores.npu(), 4, 1, 1, page_limits=limits.npu(), init_blocks=4)
+    valid = (ids > 0) & (ids < limits.repeat(2)[:, None, None])
+    expected = torch.stack(
+        ((4 * ids + 1).masked_fill(~valid, -1), scores.masked_fill(~valid, -float("inf")).view(torch.int32)), -1
+    )
+    assert torch.equal(packed.cpu(), expected.squeeze(1))

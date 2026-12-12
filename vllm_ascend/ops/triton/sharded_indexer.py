@@ -43,6 +43,9 @@ def _pack_candidates(
     BLOCK: tl.constexpr,
     ROWS_PER_PROGRAM: tl.constexpr,
     visible_lengths_ptr,
+    page_limits_ptr=None,
+    QUERY_TOKENS: tl.constexpr = 1,
+    INIT_BLOCKS: tl.constexpr = 0,
 ):
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[None, :]
     lanes = tl.program_id(1) * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)[None, :]
@@ -52,10 +55,15 @@ def _pack_candidates(
     # Pack either BF16 or FP32 QLI scores as FP32 comparison keys.
     score = tl.load(scores_ptr + row * SCORE_ROW_STRIDE + col * SCORE_COL_STRIDE, mask, -float("inf")).to(tl.float32)
     valid = (local >= 0) & (tl.abs(score) < float("inf"))
+    if page_limits_ptr is not None:
+        page_limit = tl.load(page_limits_ptr + row % QUERY_TOKENS, row < rows, 0)
+        valid &= local < page_limit
     local = tl.where(valid, local, 0).to(tl.int32)
     # Recover the remainder algebraically so mapping needs only one division.
     local_block = local // INTERLEAVE
     global_id = local + (local_block * (WORLD - 1) + RANK) * INTERLEAVE
+    if INIT_BLOCKS:
+        valid &= global_id >= INIT_BLOCKS
     global_id = tl.where(valid, global_id, -1)
     score = tl.where(valid, score, -float("inf"))
     pair = tl.reshape(tl.join(global_id, score.to(tl.int32, bitcast=True)), (ROWS_PER_PROGRAM, 2 * BLOCK))
@@ -517,6 +525,8 @@ def pack_local_candidates(
     sort_candidates=False,
     fuse_sort=False,
     visible_lengths=None,
+    page_limits=None,
+    init_blocks=0,
 ):
     """Pack local candidates as global INT32 IDs and FP32 score-bit pairs.
 
@@ -532,6 +542,8 @@ def pack_local_candidates(
     Zero denotes padding or an empty local prefix. Pack masks those rows
     before reading either candidate buffer. Positive lengths leave candidate
     filtering to the ID and score checks. Candidate inputs are read-only.
+    For unsorted MSA rows, page_limits gives each token's exclusive local
+    page bound, repeated across heads. init_blocks excludes global prefix pages.
     """
     rows, _, topk = indices.shape
     if visible_lengths is not None and (
@@ -578,7 +590,7 @@ def pack_local_candidates(
         if sort_candidates:
             indices, scores = _sort_local_candidates(indices, scores, visible_lengths)
             visible_lengths = None  # Sort inputs already contain sentinels.
-        block = PACK_COL_BLOCK
+        block = triton.next_power_of_2(topk) if page_limits is not None else PACK_COL_BLOCK
         rows_per_program = PACK_ROWS_PER_PROGRAM
         _pack_candidates[(triton.cdiv(rows, rows_per_program), triton.cdiv(topk, block))](
             indices,
@@ -596,6 +608,9 @@ def pack_local_candidates(
             block,
             rows_per_program,
             visible_lengths,
+            page_limits,
+            QUERY_TOKENS=page_limits.numel() if page_limits is not None else 1,
+            INIT_BLOCKS=init_blocks,
         )
     return packed
 
