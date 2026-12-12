@@ -19,8 +19,25 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerMetadataBuilder
 from vllm_ascend.models.minimax_m3.ops import msa_m3_npu
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
+from vllm_ascend.ops.triton.msa.msa_m3_index_topk import _decode_index_postprocess_sorted, merge_index_decode_topk16
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
-from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
+from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths, merge_packed_candidates
+
+
+@pytest.mark.parametrize("world,query_len,forced", [(2, 1, 0), (4, 8, 2)])
+def test_msa_topk16_fused_merge_matches_split(world, query_len, forced):
+    shape = (world, 4, 3 * query_len, 16)
+    ids = torch.arange(16, dtype=torch.int32) * world + torch.arange(world, dtype=torch.int32)[:, None, None, None]
+    scores = torch.randint(-3, 4, shape, generator=torch.Generator().manual_seed(64)).float()
+    scores[..., 0] = -float("inf")
+    packed = torch.stack((ids.expand(shape), scores.view(torch.int32)), -1).npu()[:, 1 : 1 + 4 // world]
+    lens = torch.tensor([0, 129, 16771], device="npu", dtype=torch.int32)
+    rows = packed.size(1) * packed.size(2)
+    raw = merge_packed_candidates(packed.reshape(-1, 16, 2), rows, world, 16).view(packed.shape[1:4])
+    expected = torch.empty_like(raw), torch.empty_like(raw[..., 0])
+    _decode_index_postprocess_sorted(raw, lens, *expected, query_len, init_blocks=forced, local_blocks=forced)
+    actual = merge_index_decode_topk16(packed, lens, query_len, init_blocks=forced, local_blocks=forced)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])

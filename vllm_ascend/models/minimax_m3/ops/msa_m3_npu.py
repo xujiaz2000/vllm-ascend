@@ -13,7 +13,7 @@ from vllm.distributed import get_tp_group
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
-from vllm_ascend.ops.triton.msa.msa_m3_index_topk import _decode_index_postprocess_sorted
+from vllm_ascend.ops.triton.msa.msa_m3_index_topk import _decode_index_postprocess_sorted, merge_index_decode_topk16
 from vllm_ascend.ops.triton.sharded_indexer import (
     build_local_key_lengths,
     merge_packed_candidates,
@@ -684,9 +684,16 @@ def minimax_m3_index_decode_sharded(
     first_head = group.rank_in_group * heads // group.world_size
     end_head = (group.rank_in_group + 1) * heads // group.world_size
     local_heads = end_head - first_head
-    owned = gathered.view(group.world_size, heads, tokens, topk, 2)[:, first_head:end_head].contiguous()
+    owned = gathered.view(group.world_size, heads, tokens, topk, 2)[:, first_head:end_head]
+    if topk == 16:
+        return merge_index_decode_topk16(
+            owned, seq_lens, decode_query_len, init_blocks=init_blocks, local_blocks=local_blocks
+        )
     winners = merge_packed_candidates(
-        owned.view(group.world_size * local_heads * tokens, topk, 2), local_heads * tokens, group.world_size, topk
+        owned.contiguous().view(group.world_size * local_heads * tokens, topk, 2),
+        local_heads * tokens,
+        group.world_size,
+        topk,
     ).view(local_heads, tokens, topk)
     indices = torch.empty_like(winners, dtype=torch.int32)
     counts = torch.empty(winners.shape[:-1], dtype=torch.int32, device=winners.device)
